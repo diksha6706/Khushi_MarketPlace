@@ -9,6 +9,9 @@
 - `CORS_ORIGINS`: Exact comma-separated HTTPS frontend origins (e.g., `https://exchange.khushi.in`). Wildcards (`*`) are rejected in production.
 - `S3_BUCKET_NAME`: Private S3/MinIO bucket with public access blocked.
 - `S3_ENDPOINT_URL`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`: Required together for custom S3/MinIO endpoints; for AWS S3 with IAM instance roles, omit `S3_ENDPOINT_URL`, `S3_ACCESS_KEY`, and `S3_SECRET_KEY`.
+- `PAYMENT_PROVIDER=disabled` (explicitly set or automatically defaulted to `disabled` whenever `APP_ENV=production`; setting `PAYMENT_PROVIDER=sandbox` in production fails fast at startup).
+- `PAYMENT_WEBHOOK_SECRET`: Optional webhook HMAC secret in development/test (falls back to a non-production sandbox string only outside production); has **no default** in production and must come from Secrets Manager once a live gateway is integrated.
+- `PAYMENT_WEBHOOK_TOLERANCE_SECONDS`: Replay tolerance window for webhook signatures (default `300` seconds; validated bounds `30–3600`).
 
 ### Frontend (`frontend/.env.production`)
 - `NEXT_PUBLIC_API_BASE_URL`: Production HTTPS API base URL (e.g., `https://api.khushi.in/api/v1`).
@@ -48,10 +51,36 @@ pg_restore --clean --if-exists --no-owner --no-privileges \
 
 ---
 
-## 4. Deferred Scope (Not Yet Built for Production)
-- **Phase 4 / Post-Phase 4 UI & Commerce:**
-  - Supplier Verification Portal UI, Supplier Diamond Inventory UI, Admin Diamond Moderation UI, and `/diamonds/[id]` detail page.
-  - Multi-supplier Order, Cart, Checkout, and Live Payment Gateway integrations.
-  - Production transactional email provider (SMTP/SES) for verification & order notifications.
+## 4. Stage 5.2.1 & 5.2.2 Orders & Payments Architecture (Implemented Controls vs. Limits)
+
+### Production Fail-Closed Behavior & Sandbox Restrictions
+- **Production default:** `Settings.payment_provider_effective` resolves to `"disabled"` (`DisabledPaymentProvider`) when `APP_ENV=production` and `PAYMENT_PROVIDER` is unset.
+- **Sandbox prohibition:** `Settings.validate_production_ready()` rejects `PAYMENT_PROVIDER=sandbox` with `ValueError`, and `SandboxPaymentProvider.__init__` raises `RuntimeError` if instantiated under `APP_ENV=production`.
+- **Fail-closed runtime endpoints:** Under `DisabledPaymentProvider`, payment initiation, out-of-band reconciliation, refund dispatch, and incoming webhook processing reject requests cleanly with `503 Service Unavailable`. Read-only `GET /orders/{order_id}/payments` remains available for order status inspection and safe lazy expiry reconciliation.
+- **No client-side simulation shortcuts:** No client or admin endpoint can mark an attempt as `CAPTURED`, `AUTHORIZED`, `FAILED`, `CANCELLED`, or `REFUNDED` directly; state changes occur only via verified HMAC-signed webhooks or authenticated provider reconciliation against the active `PaymentProvider` adapter.
+
+### Webhook Security, Replay Protection & Identifier Consistency
+- **Raw-body HMAC verification before DB writes:** Incoming webhooks (`POST /api/v1/payments/webhooks/{provider_name}`) check environment/provider enablement, enforce a `256 KB` body limit (`413` if exceeded), and verify `X-Khushi-Signature` HMAC over unmodified raw body bytes before acquiring connections or writing to PostgreSQL.
+- **Replay & deduplication:** Enforces `PAYMENT_WEBHOOK_TOLERANCE_SECONDS` timestamp bounds (`401` on stale/future/invalid signatures), unique `(provider, provider_event_id)` deduplication (`PaymentWebhookEvent`), SHA-256 `payload_sha256` equality (`409` if replayed with altered payload), allowlisted payload sanitization (stripping PAN/CVV/PIN/token keys), and external monetary `Decimal` validation (`NaN`, `Infinity`, non-positive, >2dp, or `Numeric(14,2)` overflow rejected with `422`).
+- **Strict identifier consistency:** Under canonical row locks (`Diamond -> Order -> SupplierOrder -> InventoryReservation -> PaymentAttempt -> PaymentRefund`), `attempt_id`, `provider_order_id`, and `provider_payment_id` are cross-checked against the locked `PaymentAttempt` and cross-attempt uniqueness constraints. Conflicts persist `PaymentWebhookProcessingStatus.FAILED` (`payment_webhook_identifier_mismatch` audit log) with zero payment/order/inventory mutation; missing payment/refund targets persist `UNMATCHED` (never `PROCESSED`).
+
+### Initiation, Retries, Void/Cancellation, Late Capture & Refund Recovery
+- **Payment initiation & retries:** Server derives authoritative order total and currency from `Order` (two-phase execution: advisory lock + short DB tx creates `INITIATED` attempt -> provider call with zero DB locks -> short commit to `PENDING_CUSTOMER_ACTION`). Replays check `PENDING_PAYMENT` and unexpired `reservation_expires_at` first. Retryable provider timeouts preserve `INITIATED` so same-key retry or `POST /orders/{order_id}/payments/reconcile` recovers safely without creating duplicate provider intents.
+- **Reconciliation:** `POST /orders/{order_id}/payments/reconcile` executes `provider.fetch_payment_status` strictly outside DB locks, validates identifier consistency under canonical locks (`409` + audit log on mismatch), and converges `pending`, `authorized`, `captured`, `failed`, and `cancelled` states.
+- **Cancellation & void handling:** Verified `payment.cancelled` / `payment.voided` webhooks and `"cancelled"` reconciliation responses transition only `INITIATED`, `PENDING_CUSTOMER_ACTION`, or `AUTHORIZED` attempts to `CANCELLED`, set order payment status to `FAILED` only if no other protected attempt (`CAPTURED`, `CAPTURE_ANOMALY`, `AUTHORIZED`, `INITIATED`, `PENDING_CUSTOMER_ACTION`) exists, never downgrade `CAPTURED` / `CAPTURE_ANOMALY` / `EXPIRED`, and unblock buyer payment retry, expiry, or cancellation.
+- **Late capture & capture-after-void recovery:** Late capture after reservation expiry creates an idempotent `PaymentRefund` (`PENDING`) and dispatches automatically post-commit without consuming stock. Capture arriving on an unexpired cancelled/voided attempt releases `ACTIVE` reservations (`quantity_reserved` decremented, `quantity_available` untouched), marks the attempt `CAPTURE_ANOMALY` and order `REQUIRES_REFUND` / `CAPTURE_MISMATCH`, and opens `PaymentRefund(REQUIRES_MANUAL_INTERVENTION)`.
+- **Refund dispatch & manual intervention:** Admin refund dispatch (`POST /api/v1/admin/payments/refunds/{refund_id}/dispatch`) uses lease-protected two-phase execution (`PROCESSING` + `last_dispatched_at` lease), rechecks `provider.fetch_refund_status` before `create_refund` when recovering retry/stale-lease attempts, and requires `confirm_anomaly_refund=true` for `REQUIRES_MANUAL_INTERVENTION` refunds.
+
+---
+
+## 5. Current Scope vs. Deferred Features (Not Yet Implemented / Not Production-Verified)
+
+- **Implemented & tested against isolated `khushi_marketplace_test` + `SandboxPaymentProvider`:**
+  - Auth, B2B org/membership onboarding, private KYC document workflows, supplier inventory/certifications, admin moderation, enquiries & quotations (Stage 5.1), multi-supplier order & reservation engine (Stage 5.2.1), and payment initiation/webhooks/reconciliation/void/anomaly/refund orchestration behind `PaymentProvider` + `SandboxPaymentProvider` (Stage 5.2.2 Steps 1–5).
+- **Explicitly deferred (not implemented):**
+  - **Live payment gateway integration** (Razorpay / Stripe adapters and real money settlement).
+  - **Stage 5.2.3 marketplace split settlement, commission ledger entries, and automated supplier payouts.**
+  - **Buyer/Supplier/Admin payment, checkout, cart, order, and verification UI pages** (frontend currently covers editorial public pages, catalogue/search, auth/onboarding, and supplier/admin shells).
+  - **Production transactional email/notification delivery** (SMTP/SES), Redis/queue workers, and verified production cloud deployment (AWS S3, managed PostgreSQL TLS, WAF/CDN).
 - **Temporary Placeholder Photography:**
-  - `frontend/public/images/placeholders/*.jpg` contains 6 temporary editorial placeholder assets to be replaced with studio photography before public launch.
+  - `frontend/public/images/placeholders/*.jpg` contains temporary editorial placeholder assets to be replaced with studio photography before public launch.

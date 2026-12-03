@@ -71,9 +71,86 @@ _SUPPORTED_WEBHOOK_EVENT_TYPES = {
     "payment.authorized",
     "payment.captured",
     "payment.failed",
+    "payment.cancelled",
+    "payment.voided",
     "refund.processed",
     "refund.failed",
 }
+
+_PAYMENT_LIFECYCLE_EVENT_TYPES = {
+    "payment.authorized",
+    "payment.captured",
+    "payment.failed",
+    "payment.cancelled",
+    "payment.voided",
+}
+
+_PROTECTED_ATTEMPT_STATUSES = {
+    PaymentAttemptStatus.CAPTURED,
+    PaymentAttemptStatus.CAPTURE_ANOMALY,
+    PaymentAttemptStatus.AUTHORIZED,
+    PaymentAttemptStatus.INITIATED,
+    PaymentAttemptStatus.PENDING_CUSTOMER_ACTION,
+}
+
+
+def _has_other_protected_attempt(
+    locked_attempts: list[PaymentAttempt], *, exclude_attempt_id: uuid.UUID
+) -> bool:
+    """Return True if another attempt on the order is active, authorized, or captured."""
+    return any(
+        a.id != exclude_attempt_id and a.status in _PROTECTED_ATTEMPT_STATUSES
+        for a in locked_attempts
+    )
+
+
+def _find_attempt_identifier_conflict(
+    db: Session,
+    *,
+    provider_name: str,
+    locked_attempt: PaymentAttempt,
+    supplied_attempt_id: uuid.UUID | None,
+    supplied_provider_order_id: str | None,
+    supplied_provider_payment_id: str | None,
+) -> str | None:
+    """Verify supplied attempt/provider IDs consistently belong to locked_attempt."""
+    if locked_attempt.provider != provider_name:
+        return "provider_mismatch"
+    if supplied_attempt_id is not None and locked_attempt.id != supplied_attempt_id:
+        return "attempt_id_mismatch"
+    if supplied_provider_order_id:
+        if (
+            locked_attempt.provider_order_id is not None
+            and locked_attempt.provider_order_id != supplied_provider_order_id
+        ):
+            return "provider_order_id_mismatch"
+        if locked_attempt.provider_order_id is None:
+            conflicting_attempt_id = db.scalar(
+                select(PaymentAttempt.id).where(
+                    PaymentAttempt.provider == provider_name,
+                    PaymentAttempt.provider_order_id == supplied_provider_order_id,
+                    PaymentAttempt.id != locked_attempt.id,
+                )
+            )
+            if conflicting_attempt_id is not None:
+                return "provider_order_id_belongs_to_another_attempt"
+    if supplied_provider_payment_id:
+        if (
+            locked_attempt.provider_payment_id is not None
+            and locked_attempt.provider_payment_id != supplied_provider_payment_id
+        ):
+            return "provider_payment_id_mismatch"
+        if locked_attempt.provider_payment_id is None:
+            conflicting_attempt_id = db.scalar(
+                select(PaymentAttempt.id).where(
+                    PaymentAttempt.provider == provider_name,
+                    PaymentAttempt.provider_payment_id == supplied_provider_payment_id,
+                    PaymentAttempt.id != locked_attempt.id,
+                )
+            )
+            if conflicting_attempt_id is not None:
+                return "provider_payment_id_belongs_to_another_attempt"
+    return None
 
 
 def _acquire_payment_idempotency_advisory_lock(
@@ -376,9 +453,11 @@ def initiate_order_payment(
             )
 
         if order_pre.order_status != OrderStatus.PENDING_PAYMENT:
+            order_status_val = order_pre.order_status.value
+            db.rollback()
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail=f"Order cannot initiate payment while status is '{order_pre.order_status.value}'.",
+                detail=f"Order cannot initiate payment while status is '{order_status_val}'.",
             )
 
         if order_pre.payment_status not in {
@@ -386,9 +465,11 @@ def initiate_order_payment(
             OrderPaymentStatus.PAYMENT_PENDING,
             OrderPaymentStatus.FAILED,
         }:
+            pay_status_val = order_pre.payment_status.value
+            db.rollback()
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail=f"Order payment state '{order_pre.payment_status.value}' cannot initiate a new payment.",
+                detail=f"Order payment state '{pay_status_val}' cannot initiate a new payment.",
             )
 
         locked_attempts = list(
@@ -402,6 +483,7 @@ def initiate_order_payment(
         )
         for existing_att in locked_attempts:
             if existing_att.status == PaymentAttemptStatus.AUTHORIZED:
+                db.rollback()
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
                     detail="An authorized payment attempt exists and cannot be superseded without verified provider cancellation/void.",
@@ -410,6 +492,7 @@ def initiate_order_payment(
                 PaymentAttemptStatus.INITIATED,
                 PaymentAttemptStatus.PENDING_CUSTOMER_ACTION,
             }:
+                db.rollback()
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
                     detail="An active in-flight payment attempt already exists for this order.",
@@ -539,15 +622,8 @@ def initiate_order_payment(
             failed_attempt.failure_code = exc.code
             failed_attempt.failure_reason = exc.message
             failed_attempt.failed_at = now_fail
-            has_protected = any(
-                a.id != failed_attempt.id
-                and a.status
-                in {
-                    PaymentAttemptStatus.CAPTURED,
-                    PaymentAttemptStatus.CAPTURE_ANOMALY,
-                    PaymentAttemptStatus.AUTHORIZED,
-                }
-                for a in locked_attempts_fail
+            has_protected = _has_other_protected_attempt(
+                locked_attempts_fail, exclude_attempt_id=failed_attempt.id
             )
             if (
                 locked_order_fail is not None
@@ -885,6 +961,90 @@ def _apply_verified_capture_under_canonical_locks(
         )
         return pending_refund_id
 
+    # Branch 2B: Capture arrived after attempt was explicitly cancelled/voided/expired/failed while order is still pending.
+    if target_attempt.status in {
+        PaymentAttemptStatus.CANCELLED,
+        PaymentAttemptStatus.EXPIRED,
+        PaymentAttemptStatus.FAILED,
+        PaymentAttemptStatus.SUPERSEDED,
+    }:
+        released_cnt = 0
+        for res in locked_reservations:
+            if res.status == ReservationStatus.ACTIVE:
+                diamond = locked_diamonds.get(res.diamond_id)
+                if diamond is not None:
+                    if diamond.quantity_reserved < res.quantity:
+                        raise RuntimeError(
+                            f"Invariant breach on post-void capture release for diamond {diamond.id}."
+                        )
+                    diamond.quantity_reserved -= res.quantity
+                res.status = ReservationStatus.RELEASED
+                res.released_at = now
+                released_cnt += 1
+
+        for sub in locked_subs:
+            if sub.fulfilment_status == SupplierFulfilmentStatus.PENDING_PAYMENT:
+                sub.fulfilment_status = SupplierFulfilmentStatus.CANCELLED
+                sub.cancelled_at = now
+                sub.cancellation_reason = (
+                    "Late capture received on cancelled/voided payment attempt."
+                )
+
+        target_attempt.status = PaymentAttemptStatus.CAPTURE_ANOMALY
+        target_attempt.captured_amount = captured_amount
+        target_attempt.captured_currency = captured_currency.upper()
+        target_attempt.captured_at = now
+        target_attempt.anomaly_reason = (
+            "Capture received after payment attempt cancellation/void or expiry."
+        )
+
+        locked_order.order_status = OrderStatus.REQUIRES_REFUND
+        locked_order.payment_status = OrderPaymentStatus.CAPTURE_MISMATCH
+        if not locked_order.cancellation_reason:
+            locked_order.cancellation_reason = (
+                "Late capture received on cancelled/voided payment attempt."
+            )
+
+        existing_void_cap_refund = next(
+            (
+                r
+                for r in locked_refunds
+                if r.payment_attempt_id == target_attempt.id
+                and r.reason == "capture_after_attempt_cancelled_or_voided"
+            ),
+            None,
+        )
+        if existing_void_cap_refund is None:
+            refund = PaymentRefund(
+                id=uuid.uuid4(),
+                order_id=locked_order.id,
+                payment_attempt_id=target_attempt.id,
+                provider=target_attempt.provider,
+                idempotency_key=f"refund:{target_attempt.id}:capture_after_void",
+                currency=captured_currency.upper(),
+                amount=captured_amount,
+                reason="capture_after_attempt_cancelled_or_voided",
+                status=PaymentRefundStatus.REQUIRES_MANUAL_INTERVENTION,
+                initiated_by_user_id=actor_user_id,
+            )
+            db.add(refund)
+
+        record_audit_event(
+            db,
+            actor_user_id=actor_user_id,
+            action="payment_capture_after_void_anomaly",
+            entity_type="order",
+            entity_id=locked_order.id,
+            details={
+                "payment_attempt_id": str(target_attempt.id),
+                "captured_amount": str(captured_amount),
+                "captured_currency": captured_currency.upper(),
+                "released_reservations": released_cnt,
+            },
+            ip_address=ip_address,
+        )
+        return None
+
     # Branch 3: Happy Path In-Time Matching Capture -> consume reservations & decrement stock once.
     consumed_cnt = 0
     for res in locked_reservations:
@@ -977,15 +1137,8 @@ def _apply_verified_failure_under_canonical_locks(
     target_attempt.failure_reason = failure_reason or "Payment failed at provider."
     target_attempt.failed_at = now
 
-    has_captured_or_authorized = any(
-        a.id != target_attempt.id
-        and a.status
-        in {
-            PaymentAttemptStatus.CAPTURED,
-            PaymentAttemptStatus.CAPTURE_ANOMALY,
-            PaymentAttemptStatus.AUTHORIZED,
-        }
-        for a in locked_attempts
+    has_captured_or_authorized = _has_other_protected_attempt(
+        locked_attempts, exclude_attempt_id=target_attempt.id
     )
     if (
         not has_captured_or_authorized
@@ -1003,6 +1156,71 @@ def _apply_verified_failure_under_canonical_locks(
         entity_id=locked_order.id,
         details={
             "payment_attempt_id": str(target_attempt.id),
+            "failure_code": target_attempt.failure_code,
+        },
+        ip_address=ip_address,
+    )
+
+
+def _apply_verified_cancelled_under_canonical_locks(
+    db: Session,
+    *,
+    locked_order: Order,
+    locked_attempts: list[PaymentAttempt],
+    target_attempt: PaymentAttempt,
+    provider_order_id: str | None,
+    provider_payment_id: str | None,
+    failure_code: str | None,
+    failure_reason: str | None,
+    actor_user_id: uuid.UUID | None,
+    ip_address: str | None,
+) -> None:
+    """Apply verified provider void/cancellation under canonical locks without downgrading terminal captures."""
+    if target_attempt.status not in {
+        PaymentAttemptStatus.INITIATED,
+        PaymentAttemptStatus.PENDING_CUSTOMER_ACTION,
+        PaymentAttemptStatus.AUTHORIZED,
+    }:
+        return
+
+    now = datetime.now(UTC)
+    if provider_order_id and target_attempt.provider_order_id is None:
+        target_attempt.provider_order_id = provider_order_id
+    if provider_payment_id and target_attempt.provider_payment_id is None:
+        target_attempt.provider_payment_id = provider_payment_id
+
+    prior_status = target_attempt.status
+    target_attempt.status = PaymentAttemptStatus.CANCELLED
+    target_attempt.failure_code = failure_code or "payment_cancelled"
+    target_attempt.failure_reason = (
+        failure_reason or "Payment authorization cancelled or voided at provider."
+    )
+    target_attempt.failed_at = now
+
+    has_protected = _has_other_protected_attempt(
+        locked_attempts, exclude_attempt_id=target_attempt.id
+    )
+    if (
+        not has_protected
+        and locked_order.order_status == OrderStatus.PENDING_PAYMENT
+        and locked_order.payment_status
+        in {
+            OrderPaymentStatus.UNPAID,
+            OrderPaymentStatus.PAYMENT_PENDING,
+            OrderPaymentStatus.AUTHORIZED,
+        }
+    ):
+        locked_order.payment_status = OrderPaymentStatus.FAILED
+
+    record_audit_event(
+        db,
+        actor_user_id=actor_user_id,
+        action="payment_attempt_cancelled_by_provider",
+        entity_type="order",
+        entity_id=locked_order.id,
+        details={
+            "payment_attempt_id": str(target_attempt.id),
+            "prior_status": prior_status.value,
             "failure_code": target_attempt.failure_code,
         },
         ip_address=ip_address,
@@ -1368,6 +1586,7 @@ def process_payment_webhook(
                 PaymentWebhookProcessingStatus.PROCESSED,
                 PaymentWebhookProcessingStatus.IGNORED,
                 PaymentWebhookProcessingStatus.UNMATCHED,
+                PaymentWebhookProcessingStatus.FAILED,
             }:
                 db.commit()
                 return existing_event, "duplicate"
@@ -1453,12 +1672,74 @@ def process_payment_webhook(
             else None
         )
 
-        if verified.event_type == "payment.captured":
-            if locked_attempt is None:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail="Locked payment attempt not found.",
+        if (
+            verified.event_type in _PAYMENT_LIFECYCLE_EVENT_TYPES
+            and locked_attempt is None
+        ):
+            webhook_event.payment_attempt_id = None
+            webhook_event.order_id = None
+            webhook_event.processing_status = PaymentWebhookProcessingStatus.UNMATCHED
+            webhook_event.processing_error = "unmatched_payment_attempt"
+            webhook_event.processed_at = datetime.now(UTC)
+            record_audit_event(
+                db,
+                actor_user_id=None,
+                action="payment_webhook_unmatched",
+                entity_type="payment_webhook_event",
+                entity_id=webhook_event.id,
+                details={
+                    "provider": verified.provider,
+                    "provider_event_id": verified.provider_event_id,
+                    "event_type": verified.event_type,
+                    "reason": "unmatched_payment_attempt",
+                },
+                ip_address=ip_address,
+            )
+            db.commit()
+            return webhook_event, "unmatched"
+
+        if locked_attempt is not None:
+            identifier_conflict = _find_attempt_identifier_conflict(
+                db,
+                provider_name=verified.provider,
+                locked_attempt=locked_attempt,
+                supplied_attempt_id=verified.attempt_id,
+                supplied_provider_order_id=verified.provider_order_id,
+                supplied_provider_payment_id=verified.provider_payment_id,
+            )
+            if identifier_conflict is not None:
+                webhook_event.payment_attempt_id = None
+                webhook_event.order_id = None
+                webhook_event.processing_status = PaymentWebhookProcessingStatus.FAILED
+                webhook_event.processing_error = (
+                    f"provider_identifier_mismatch:{identifier_conflict}"[:255]
                 )
+                webhook_event.processed_at = datetime.now(UTC)
+                record_audit_event(
+                    db,
+                    actor_user_id=None,
+                    action="payment_webhook_identifier_mismatch",
+                    entity_type="payment_webhook_event",
+                    entity_id=webhook_event.id,
+                    details={
+                        "provider": verified.provider,
+                        "provider_event_id": verified.provider_event_id,
+                        "event_type": verified.event_type,
+                        "conflict_reason": identifier_conflict,
+                        "resolved_attempt_id": str(locked_attempt.id),
+                        "resolved_order_id": str(locked_order.id),
+                        "supplied_attempt_id": (
+                            str(verified.attempt_id) if verified.attempt_id else None
+                        ),
+                        "supplied_provider_order_id": verified.provider_order_id,
+                        "supplied_provider_payment_id": verified.provider_payment_id,
+                    },
+                    ip_address=ip_address,
+                )
+                db.commit()
+                return webhook_event, "failed"
+
+        if verified.event_type == "payment.captured":
             pending_refund_to_dispatch = _apply_verified_capture_under_canonical_locks(
                 db,
                 locked_diamonds=locked_diamonds,
@@ -1476,31 +1757,42 @@ def process_payment_webhook(
                 ip_address=ip_address,
             )
         elif verified.event_type == "payment.authorized":
-            if locked_attempt is not None:
-                _apply_verified_authorized_under_canonical_locks(
-                    db,
-                    locked_order=locked_order,
-                    locked_attempts=locked_attempts,
-                    target_attempt=locked_attempt,
-                    provider_order_id=verified.provider_order_id,
-                    provider_payment_id=verified.provider_payment_id,
-                    actor_user_id=None,
-                    ip_address=ip_address,
-                )
+            _apply_verified_authorized_under_canonical_locks(
+                db,
+                locked_order=locked_order,
+                locked_attempts=locked_attempts,
+                target_attempt=locked_attempt,
+                provider_order_id=verified.provider_order_id,
+                provider_payment_id=verified.provider_payment_id,
+                actor_user_id=None,
+                ip_address=ip_address,
+            )
         elif verified.event_type == "payment.failed":
-            if locked_attempt is not None:
-                _apply_verified_failure_under_canonical_locks(
-                    db,
-                    locked_order=locked_order,
-                    locked_attempts=locked_attempts,
-                    target_attempt=locked_attempt,
-                    provider_order_id=verified.provider_order_id,
-                    provider_payment_id=verified.provider_payment_id,
-                    failure_code=verified.failure_code,
-                    failure_reason=verified.failure_reason,
-                    actor_user_id=None,
-                    ip_address=ip_address,
-                )
+            _apply_verified_failure_under_canonical_locks(
+                db,
+                locked_order=locked_order,
+                locked_attempts=locked_attempts,
+                target_attempt=locked_attempt,
+                provider_order_id=verified.provider_order_id,
+                provider_payment_id=verified.provider_payment_id,
+                failure_code=verified.failure_code,
+                failure_reason=verified.failure_reason,
+                actor_user_id=None,
+                ip_address=ip_address,
+            )
+        elif verified.event_type in {"payment.cancelled", "payment.voided"}:
+            _apply_verified_cancelled_under_canonical_locks(
+                db,
+                locked_order=locked_order,
+                locked_attempts=locked_attempts,
+                target_attempt=locked_attempt,
+                provider_order_id=verified.provider_order_id,
+                provider_payment_id=verified.provider_payment_id,
+                failure_code=verified.failure_code,
+                failure_reason=verified.failure_reason,
+                actor_user_id=None,
+                ip_address=ip_address,
+            )
         elif verified.event_type in {"refund.processed", "refund.failed"}:
             locked_refund = next(
                 (
@@ -1520,20 +1812,41 @@ def process_payment_webhook(
                 ),
                 None,
             )
-            if locked_refund is not None:
-                if verified.event_type == "refund.processed":
-                    locked_refund.status = PaymentRefundStatus.SUCCEEDED
-                    if verified.provider_refund_id:
-                        locked_refund.provider_refund_id = verified.provider_refund_id
-                    locked_refund.failure_reason = None
-                    locked_refund.processed_at = datetime.now(UTC)
-                    if locked_order.order_status == OrderStatus.REQUIRES_REFUND:
-                        locked_order.order_status = OrderStatus.CANCELLED
-                    locked_order.payment_status = OrderPaymentStatus.REFUNDED
-                    locked_order.cancelled_at = locked_order.cancelled_at or datetime.now(UTC)
-                elif locked_refund.status != PaymentRefundStatus.SUCCEEDED:
-                    locked_refund.status = PaymentRefundStatus.FAILED
-                    locked_refund.failure_reason = verified.failure_reason or "refund_failed_webhook"
+            if locked_refund is None:
+                webhook_event.payment_attempt_id = None
+                webhook_event.order_id = None
+                webhook_event.processing_status = PaymentWebhookProcessingStatus.UNMATCHED
+                webhook_event.processing_error = "unmatched_refund_record"
+                webhook_event.processed_at = datetime.now(UTC)
+                record_audit_event(
+                    db,
+                    actor_user_id=None,
+                    action="payment_webhook_unmatched",
+                    entity_type="payment_webhook_event",
+                    entity_id=webhook_event.id,
+                    details={
+                        "provider": verified.provider,
+                        "provider_event_id": verified.provider_event_id,
+                        "event_type": verified.event_type,
+                        "reason": "unmatched_refund_record",
+                    },
+                    ip_address=ip_address,
+                )
+                db.commit()
+                return webhook_event, "unmatched"
+            if verified.event_type == "refund.processed":
+                locked_refund.status = PaymentRefundStatus.SUCCEEDED
+                if verified.provider_refund_id:
+                    locked_refund.provider_refund_id = verified.provider_refund_id
+                locked_refund.failure_reason = None
+                locked_refund.processed_at = datetime.now(UTC)
+                if locked_order.order_status == OrderStatus.REQUIRES_REFUND:
+                    locked_order.order_status = OrderStatus.CANCELLED
+                locked_order.payment_status = OrderPaymentStatus.REFUNDED
+                locked_order.cancelled_at = locked_order.cancelled_at or datetime.now(UTC)
+            elif locked_refund.status != PaymentRefundStatus.SUCCEEDED:
+                locked_refund.status = PaymentRefundStatus.FAILED
+                locked_refund.failure_reason = verified.failure_reason or "refund_failed_webhook"
 
         webhook_event.payment_attempt_id = locked_attempt.id if locked_attempt else None
         webhook_event.order_id = locked_order.id
@@ -1692,6 +2005,58 @@ def reconcile_order_payment(
             detail="Payment attempt not found under lock.",
         )
 
+    if recovered_intent is not None:
+        reconcile_conflict = _find_attempt_identifier_conflict(
+            db,
+            provider_name=recovered_intent.provider,
+            locked_attempt=locked_attempt,
+            supplied_attempt_id=None,
+            supplied_provider_order_id=recovered_intent.provider_order_id,
+            supplied_provider_payment_id=None,
+        )
+    elif provider_status.status != "not_found":
+        reconcile_conflict = _find_attempt_identifier_conflict(
+            db,
+            provider_name=provider_status.provider,
+            locked_attempt=locked_attempt,
+            supplied_attempt_id=provider_status.attempt_id,
+            supplied_provider_order_id=provider_status.provider_order_id,
+            supplied_provider_payment_id=provider_status.provider_payment_id,
+        )
+    else:
+        reconcile_conflict = None
+
+    if reconcile_conflict is not None:
+        record_audit_event(
+            db,
+            actor_user_id=actor_user.id,
+            action="payment_reconciliation_identifier_mismatch",
+            entity_type="order",
+            entity_id=locked_order.id,
+            details={
+                "payment_attempt_id": str(locked_attempt.id),
+                "conflict_reason": reconcile_conflict,
+                "provider_status": provider_status.status,
+                "supplied_attempt_id": (
+                    str(provider_status.attempt_id)
+                    if provider_status.attempt_id
+                    else None
+                ),
+                "supplied_provider_order_id": (
+                    recovered_intent.provider_order_id
+                    if recovered_intent is not None
+                    else provider_status.provider_order_id
+                ),
+                "supplied_provider_payment_id": provider_status.provider_payment_id,
+            },
+            ip_address=ip_address,
+        )
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Provider returned conflicting payment identifiers during reconciliation.",
+        )
+
     if recovered_intent is not None and locked_attempt.status == PaymentAttemptStatus.INITIATED:
         locked_attempt.provider_order_id = recovered_intent.provider_order_id
         locked_attempt.client_action_payload = recovered_intent.client_action_payload
@@ -1726,6 +2091,19 @@ def reconcile_order_payment(
         )
     elif provider_status.status == "failed":
         _apply_verified_failure_under_canonical_locks(
+            db,
+            locked_order=locked_order,
+            locked_attempts=locked_attempts,
+            target_attempt=locked_attempt,
+            provider_order_id=provider_status.provider_order_id,
+            provider_payment_id=provider_status.provider_payment_id,
+            failure_code=provider_status.failure_code,
+            failure_reason=provider_status.failure_reason,
+            actor_user_id=actor_user.id,
+            ip_address=ip_address,
+        )
+    elif provider_status.status == "cancelled":
+        _apply_verified_cancelled_under_canonical_locks(
             db,
             locked_order=locked_order,
             locked_attempts=locked_attempts,

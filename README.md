@@ -8,9 +8,15 @@ A production-oriented B2C & B2B diamond marketplace built with Next.js (JavaScri
 2. **Multi-Supplier Orders & Sub-Orders:** Buyer checkouts create one parent `order` split into supplier-wise `supplier_orders` for independent fulfilment and tracking.
 3. **Separated Payment Reconciliation & Supplier Settlement:** Parent-order payment reconciliation (including partial payments, refunds, and failed payment attempts) is strictly decoupled from `supplier_orders` settlement and `commission_ledger`.
 4. **Currency & Monetary Precision:** All monetary values use `NUMERIC` / `Decimal` (never floating-point). `INR` is the default currency, with one currency enforced per checkout in the initial MVP.
-5. **Concurrency Safety:** Inventory reservations and checkouts run inside PostgreSQL transactions using row-level locking (`SELECT ... FOR UPDATE`) to prevent double-selling unique stones.
-6. **Payment Abstraction:** Gateway logic sits behind a `PaymentProvider` interface (Razorpay as the initial India-focused candidate, Stripe as a future provider), introduced in Phase 7 after verifying marketplace split-settlement eligibility.
+5. **Concurrency Safety:** Inventory reservations, order state transitions, and payment webhook/reconciliation updates run inside PostgreSQL transactions using canonical row-level lock ordering (`Diamond -> Order -> SupplierOrder -> InventoryReservation -> PaymentAttempt -> PaymentRefund`), with zero external provider calls inside DB locks.
+6. **Payment Abstraction (Stage 5.2.2):** Gateway orchestration sits behind `PaymentProvider`. Production defaults fail-closed to `PAYMENT_PROVIDER=disabled` (`DisabledPaymentProvider`), forbids `sandbox` at startup, and requires explicit HMAC webhook configuration (`PAYMENT_WEBHOOK_SECRET`, `PAYMENT_WEBHOOK_TOLERANCE_SECONDS`). Non-production dev/test uses `SandboxPaymentProvider` with HMAC-signed webhooks, idempotent payment initiation/refund dispatch, void/cancellation handling, and anomaly/late-capture recovery. Live gateways (Razorpay/Stripe) and Stage 5.2.3 commission/settlement ledgers remain deferred.
 7. **Extensible Business Memberships:** `business_accounts` + `business_memberships` allow multiple team members per B2B buyer or supplier organization.
+
+## Order & Payment Configuration & Testing Notes
+
+- Production defaults: `PAYMENT_PROVIDER` resolves to `disabled` when `APP_ENV=production` (all payment mutation endpoints fail closed with `503`); `PAYMENT_WEBHOOK_SECRET` has no production fallback; `PAYMENT_WEBHOOK_TOLERANCE_SECONDS` defaults to `300`.
+- See [docs/RELEASE_READINESS.md](docs/RELEASE_READINESS.md) for full Stage 5.2.1 / 5.2.2 operational controls, sandbox limits, and explicitly deferred production scope.
+- Automated backend tests run strictly against the isolated `khushi_marketplace_test` PostgreSQL database (enforced by `backend/tests/conftest.py`). Never run automated tests against development (`khushi_marketplace`) or production databases.
 
 ## Phase 1 Setup (Foundation & Design Shell)
 

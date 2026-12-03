@@ -105,7 +105,7 @@ class PaymentWebhookAckOut(BaseModel):
     """Minimal acknowledgment returned after raw-body signature verification and atomic handling."""
 
     received: bool
-    status: Literal["processed", "duplicate", "ignored", "unmatched"]
+    status: Literal["processed", "duplicate", "ignored", "unmatched", "failed"]
     event_id: str
 
 

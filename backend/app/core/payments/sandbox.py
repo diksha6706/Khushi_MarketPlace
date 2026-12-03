@@ -409,32 +409,84 @@ class SandboxPaymentProvider:
             with self._lock:
                 self._evict_if_full(self._payment_outcomes)
                 existing_outcome = self._payment_outcomes.get(attempt_id)
-                if event_type == "payment.captured":
-                    self._payment_outcomes[attempt_id] = ProviderPaymentStatusResult(
-                        provider=self.provider_name,
-                        status="captured",
-                        attempt_id=attempt_id,
-                        provider_order_id=provider_order_id,
-                        provider_payment_id=provider_payment_id,
-                        captured_amount=captured_amount,
-                        captured_currency=captured_currency,
-                        failure_code=None,
-                        failure_reason=None,
+                id_conflict = existing_outcome is not None and (
+                    (
+                        provider_order_id is not None
+                        and existing_outcome.provider_order_id is not None
+                        and provider_order_id != existing_outcome.provider_order_id
                     )
-                elif event_type == "payment.failed" and (
-                    existing_outcome is None or existing_outcome.status != "captured"
-                ):
-                    self._payment_outcomes[attempt_id] = ProviderPaymentStatusResult(
-                        provider=self.provider_name,
-                        status="failed",
-                        attempt_id=attempt_id,
-                        provider_order_id=provider_order_id,
-                        provider_payment_id=provider_payment_id,
-                        captured_amount=None,
-                        captured_currency=None,
-                        failure_code=failure_code,
-                        failure_reason=failure_reason,
+                    or (
+                        provider_payment_id is not None
+                        and existing_outcome.provider_payment_id is not None
+                        and provider_payment_id != existing_outcome.provider_payment_id
                     )
+                )
+                if not id_conflict:
+                    resolved_provider_order_id = provider_order_id or (
+                        existing_outcome.provider_order_id
+                        if existing_outcome is not None
+                        else None
+                    )
+                    resolved_provider_payment_id = provider_payment_id or (
+                        existing_outcome.provider_payment_id
+                        if existing_outcome is not None
+                        else None
+                    )
+                    if event_type == "payment.captured":
+                        self._payment_outcomes[attempt_id] = ProviderPaymentStatusResult(
+                            provider=self.provider_name,
+                            status="captured",
+                            attempt_id=attempt_id,
+                            provider_order_id=resolved_provider_order_id,
+                            provider_payment_id=resolved_provider_payment_id,
+                            captured_amount=captured_amount,
+                            captured_currency=captured_currency,
+                            failure_code=None,
+                            failure_reason=None,
+                        )
+                    elif event_type == "payment.authorized" and (
+                        existing_outcome is None
+                        or existing_outcome.status in {"pending", "authorized", "not_found"}
+                    ):
+                        self._payment_outcomes[attempt_id] = ProviderPaymentStatusResult(
+                            provider=self.provider_name,
+                            status="authorized",
+                            attempt_id=attempt_id,
+                            provider_order_id=resolved_provider_order_id,
+                            provider_payment_id=resolved_provider_payment_id,
+                            captured_amount=None,
+                            captured_currency=None,
+                            failure_code=None,
+                            failure_reason=None,
+                        )
+                    elif event_type == "payment.failed" and (
+                        existing_outcome is None or existing_outcome.status != "captured"
+                    ):
+                        self._payment_outcomes[attempt_id] = ProviderPaymentStatusResult(
+                            provider=self.provider_name,
+                            status="failed",
+                            attempt_id=attempt_id,
+                            provider_order_id=resolved_provider_order_id,
+                            provider_payment_id=resolved_provider_payment_id,
+                            captured_amount=None,
+                            captured_currency=None,
+                            failure_code=failure_code,
+                            failure_reason=failure_reason,
+                        )
+                    elif event_type in {"payment.cancelled", "payment.voided"} and (
+                        existing_outcome is None or existing_outcome.status != "captured"
+                    ):
+                        self._payment_outcomes[attempt_id] = ProviderPaymentStatusResult(
+                            provider=self.provider_name,
+                            status="cancelled",
+                            attempt_id=attempt_id,
+                            provider_order_id=resolved_provider_order_id,
+                            provider_payment_id=resolved_provider_payment_id,
+                            captured_amount=None,
+                            captured_currency=None,
+                            failure_code=failure_code or "payment_cancelled",
+                            failure_reason=failure_reason,
+                        )
 
         return VerifiedWebhookEvent(
             provider=self.provider_name,
