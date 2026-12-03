@@ -1,6 +1,8 @@
 """Supplier verification, KYC document custody, and admin approval service."""
 
 from datetime import UTC, datetime
+import logging
+import math
 import uuid
 
 from fastapi import HTTPException, status
@@ -27,8 +29,10 @@ from app.models.supplier import (
 from app.models.user import PlatformRole, User
 from app.schemas.business import AuditLogOut
 from app.schemas.supplier import (
+    AdminSupplierListResponse,
     AdminSupplierReviewRequest,
     SupplierDetailOut,
+    SupplierDocumentDeleteResponse,
     SupplierDocumentDownloadResponse,
     SupplierDocumentOut,
     SupplierProfileOut,
@@ -36,6 +40,8 @@ from app.schemas.supplier import (
 )
 from app.services.audit_service import list_entity_audit_logs, record_audit_event
 from app.services.auth_service import normalize_email
+
+logger = logging.getLogger("khushi.suppliers")
 
 
 def _clean_opt(val: str | None) -> str | None:
@@ -60,7 +66,10 @@ def _to_supplier_out(
         tax_id=business.tax_id,
         contact_email=business.contact_email,
         contact_phone=business.contact_phone,
+        address_line1=business.address_line1,
         city=business.city,
+        state=business.state,
+        postal_code=business.postal_code,
         country=business.country,
         years_in_business=profile.years_in_business,
         specialties=profile.specialties,
@@ -112,6 +121,28 @@ def require_approved_supplier_profile(
     return profile
 
 
+def _ensure_supplier_editable(profile: SupplierProfile) -> None:
+    """Enforce profile and KYC lock when pending review, approved, or suspended."""
+    if profile.verification_status == SupplierVerificationStatus.SUSPENDED:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Suspended supplier profiles cannot be modified.",
+        )
+    if profile.verification_status == SupplierVerificationStatus.APPROVED or (
+        profile.verification_status == SupplierVerificationStatus.PENDING
+        and profile.submitted_at is not None
+    ):
+        label = (
+            "submitted_pending_review"
+            if profile.verification_status == SupplierVerificationStatus.PENDING
+            else profile.verification_status.value
+        )
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Supplier profile cannot be modified while verification is {label}.",
+        )
+
+
 def upsert_supplier_profile(
     db: Session,
     *,
@@ -124,22 +155,8 @@ def upsert_supplier_profile(
     ensure_supplier_business(business)
 
     profile = get_supplier_profile_for_business(db, business_id=business.id)
-    if profile is not None and profile.verification_status == SupplierVerificationStatus.SUSPENDED:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Suspended supplier profiles cannot be modified.",
-        )
-    if profile is not None and (
-        profile.verification_status == SupplierVerificationStatus.APPROVED
-        or (
-            profile.verification_status == SupplierVerificationStatus.PENDING
-            and profile.submitted_at is not None
-        )
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"Supplier profile cannot be modified while verification is {profile.verification_status.value}.",
-        )
+    if profile is not None:
+        _ensure_supplier_editable(profile)
 
     is_new = profile is None
     if profile is None:
@@ -229,14 +246,7 @@ def upload_supplier_kyc_document(
             detail="Create your supplier profile before uploading KYC documents.",
         )
 
-    if profile.verification_status in (
-        SupplierVerificationStatus.APPROVED,
-        SupplierVerificationStatus.SUSPENDED,
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"Cannot upload KYC documents while verification status is {profile.verification_status.value}.",
-        )
+    _ensure_supplier_editable(profile)
 
     detected_mime, ext, safe_name, checksum = validate_document_bytes(
         content=content,
@@ -319,6 +329,14 @@ def submit_supplier_verification(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Cannot submit supplier verification from status {profile.verification_status.value}.",
         )
+    if (
+        profile.verification_status == SupplierVerificationStatus.PENDING
+        and profile.submitted_at is not None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Supplier verification has already been submitted and is pending admin review.",
+        )
 
     missing = []
     for attr, label in [
@@ -366,6 +384,106 @@ def submit_supplier_verification(
     db.commit()
     db.refresh(profile)
     return _to_supplier_out(profile, business, doc_count=doc_count)
+
+
+def delete_supplier_kyc_document(
+    db: Session,
+    *,
+    business: BusinessAccount,
+    document_id: uuid.UUID,
+    actor: User,
+    storage: S3StorageService,
+    ip_address: str | None = None,
+) -> tuple[SupplierDocumentDeleteResponse, int]:
+    """Delete a supplier KYC document (DB first, then safe storage cleanup)."""
+    ensure_supplier_business(business)
+    profile = get_supplier_profile_for_business(db, business_id=business.id)
+    if profile is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Supplier profile has not been created yet.",
+        )
+    _ensure_supplier_editable(profile)
+
+    doc = db.scalar(
+        select(SupplierDocument).where(
+            SupplierDocument.id == document_id,
+            SupplierDocument.supplier_profile_id == profile.id,
+        )
+    )
+    if doc is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Supplier KYC document not found.",
+        )
+
+    doc_id = doc.id
+    storage_key = doc.storage_key
+    doc_type_val = doc.document_type.value
+    filename = doc.original_filename
+
+    record_audit_event(
+        db,
+        actor_user_id=actor.id,
+        action="supplier_kyc_deleted",
+        entity_type="supplier_profile",
+        entity_id=profile.id,
+        details={
+            "document_id": str(doc_id),
+            "document_type": doc_type_val,
+            "filename": filename,
+        },
+        ip_address=ip_address,
+    )
+    db.delete(doc)
+    db.commit()
+
+    try:
+        storage.delete_object(storage_key=storage_key)
+    except Exception as exc:
+        logger.error(
+            "Orphaned S3 object after supplier KYC DB deletion storage_key=%s document_id=%s profile_id=%s error=%s",
+            storage_key,
+            doc_id,
+            profile.id,
+            exc,
+        )
+        record_audit_event(
+            db,
+            actor_user_id=actor.id,
+            action="supplier_kyc_storage_orphan_logged",
+            entity_type="supplier_profile",
+            entity_id=profile.id,
+            details={
+                "document_id": str(doc_id),
+                "storage_key": storage_key,
+                "error": exc.__class__.__name__,
+            },
+            ip_address=ip_address,
+        )
+        db.commit()
+        return (
+            SupplierDocumentDeleteResponse(
+                document_id=doc_id,
+                db_deleted=True,
+                storage_deleted=False,
+                warning=(
+                    "Document record was deleted, but object storage cleanup failed; "
+                    "the orphaned key has been logged for deferred cleanup."
+                ),
+            ),
+            status.HTTP_202_ACCEPTED,
+        )
+
+    return (
+        SupplierDocumentDeleteResponse(
+            document_id=doc_id,
+            db_deleted=True,
+            storage_deleted=True,
+            warning=None,
+        ),
+        status.HTTP_200_OK,
+    )
 
 
 def get_supplier_detail(
@@ -499,8 +617,10 @@ def list_suppliers_for_admin(
     db: Session,
     *,
     verification_status: SupplierVerificationStatus | None = None,
-) -> list[SupplierProfileOut]:
-    """List supplier verification applications for admin review."""
+    page: int = 1,
+    page_size: int = 20,
+) -> AdminSupplierListResponse:
+    """List supplier verification applications for admin review with pagination."""
     doc_counts = (
         select(
             SupplierDocument.supplier_profile_id,
@@ -525,20 +645,38 @@ def list_suppliers_for_admin(
             doc_counts.c.supplier_profile_id == SupplierProfile.id,
         )
     )
+    count_stmt = select(func.count(SupplierProfile.id))
 
     if verification_status is not None:
         stmt = stmt.where(SupplierProfile.verification_status == verification_status)
+        count_stmt = count_stmt.where(
+            SupplierProfile.verification_status == verification_status
+        )
 
-    stmt = stmt.order_by(
-        SupplierProfile.submitted_at.desc().nullslast(),
-        SupplierProfile.created_at.desc(),
+    total = int(db.scalar(count_stmt) or 0)
+    total_pages = max(1, math.ceil(total / page_size))
+
+    stmt = (
+        stmt.order_by(
+            SupplierProfile.submitted_at.desc().nullslast(),
+            SupplierProfile.created_at.desc(),
+            SupplierProfile.id.asc(),
+        )
+        .offset((page - 1) * page_size)
+        .limit(page_size)
     )
 
     rows = db.execute(stmt).all()
-    return [
-        _to_supplier_out(profile, business, doc_count=int(cnt or 0))
-        for profile, business, cnt in rows
-    ]
+    return AdminSupplierListResponse(
+        items=[
+            _to_supplier_out(profile, business, doc_count=int(cnt or 0))
+            for profile, business, cnt in rows
+        ],
+        total=total,
+        page=page,
+        page_size=page_size,
+        total_pages=total_pages,
+    )
 
 
 def review_supplier_verification(

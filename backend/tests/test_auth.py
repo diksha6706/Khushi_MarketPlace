@@ -222,13 +222,18 @@ def test_role_based_access_and_account_status_management(client, db_session):
         == 403
     )
 
-    # Admin can list users and suspend a user
+    # Admin can list users with consistent pagination and suspend a user
     users_res = client.get(
         "/api/v1/admin/users",
         headers={"Authorization": f"Bearer {admin_login['access_token']}"},
     )
     assert users_res.status_code == 200
-    assert len(users_res.json()) == 3
+    users_payload = users_res.json()
+    assert users_payload["total"] == 3
+    assert users_payload["page"] == 1
+    assert users_payload["page_size"] == 20
+    assert users_payload["total_pages"] == 1
+    assert len(users_payload["items"]) == 3
 
     cust_id = cust_login["user"]["id"]
     suspend_res = client.patch(

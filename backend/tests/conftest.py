@@ -129,6 +129,15 @@ def clean_tables():
         conn.execute(
             text(
                 "TRUNCATE TABLE "
+                "payment_refunds, "
+                "payment_webhook_events, "
+                "payment_attempts, "
+                "inventory_reservations, "
+                "order_items, "
+                "supplier_orders, "
+                "orders, "
+                "diamond_quotations, "
+                "diamond_enquiries, "
                 "diamond_media, "
                 "diamond_certifications, "
                 "diamonds, "

@@ -236,6 +236,7 @@ class DiamondOut(BaseModel):
     price_per_carat: Decimal
     total_price: Decimal
     quantity_available: int
+    sellable_quantity: int = 0
     is_available: bool
     listing_status: DiamondListingStatus
     moderation_reason: str | None
@@ -251,6 +252,51 @@ class DiamondListResponse(BaseModel):
     """Paginated diamond search/catalogue response."""
 
     items: list[DiamondOut]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+
+
+class PublicDiamondOut(BaseModel):
+    """Sanitized public diamond catalogue and detail output (no moderation or KYC fields)."""
+
+    id: uuid.UUID
+    supplier_profile_id: uuid.UUID
+    supplier_display_name: str
+    supplier_origin_hub: str | None
+    sku: str
+    title: str
+    description: str | None
+    origin_type: DiamondOrigin
+    shape: DiamondShape
+    carat: Decimal
+    color: DiamondColor
+    clarity: DiamondClarity
+    cut: DiamondGrade | None
+    polish: DiamondGrade
+    symmetry: DiamondGrade
+    fluorescence: DiamondFluorescence
+    measurements_mm: str | None
+    table_pct: Decimal | None
+    depth_pct: Decimal | None
+    currency: str
+    price_per_carat: Decimal
+    total_price: Decimal
+    quantity_available: int
+    is_available: bool
+    listing_status: DiamondListingStatus
+    published_at: datetime | None
+    certifications: list[DiamondCertificationOut] = Field(default_factory=list)
+    media: list[DiamondMediaOut] = Field(default_factory=list)
+    created_at: datetime
+    updated_at: datetime
+
+
+class PublicDiamondListResponse(BaseModel):
+    """Paginated public diamond catalogue response."""
+
+    items: list[PublicDiamondOut]
     total: int
     page: int
     page_size: int
@@ -287,3 +333,12 @@ class SignedAssetUrlResponse(BaseModel):
     expires_in: int
     filename: str
     mime_type: str
+
+
+class DiamondAssetDeleteResponse(BaseModel):
+    """Explicit deletion result reporting DB commit and storage cleanup outcome."""
+
+    asset_id: uuid.UUID
+    db_deleted: bool = True
+    storage_deleted: bool
+    warning: str | None = None

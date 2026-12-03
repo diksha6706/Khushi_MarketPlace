@@ -60,6 +60,13 @@ test.describe("Authentication validation, portal access, and admin authorization
     await expect(page.getByRole("heading", { name: "Ananya Rao" })).toBeVisible();
 
     // Session persistence: reload restores authenticated session via HttpOnly refresh cookie
+    const hasSessionHint = await page.evaluate(() => ({
+      hint: window.localStorage.getItem("khushi_has_session"),
+      keys: Object.keys(window.localStorage),
+    }));
+    expect(hasSessionHint.hint).toBe("1");
+    expect(hasSessionHint.keys).toEqual(["khushi_has_session"]);
+
     const refreshOnReloadPromise = page.waitForResponse(
       (res) =>
         res.url().endsWith("/api/v1/auth/refresh") &&
@@ -69,6 +76,58 @@ test.describe("Authentication validation, portal access, and admin authorization
     const refreshOnReloadRes = await refreshOnReloadPromise;
     expect(refreshOnReloadRes.status()).toBe(200);
     await expect(page.getByRole("heading", { name: "Ananya Rao" })).toBeVisible();
+
+    // Concurrent 401 calls share a single in-flight /auth/refresh request (never triggering false logout)
+    let businessesForced401 = false;
+    let enquiriesForced401 = false;
+    let concurrentRefreshCalls = 0;
+    const onRefreshReq = (req) => {
+      if (req.url().endsWith("/api/v1/auth/refresh") && req.method() === "POST") {
+        concurrentRefreshCalls += 1;
+      }
+    };
+    page.on("request", onRefreshReq);
+
+    await page.route("**/api/v1/businesses", async (route) => {
+      if (!businessesForced401 && route.request().method() === "GET") {
+        businessesForced401 = true;
+        await route.fulfill({
+          status: 401,
+          contentType: "application/json",
+          body: JSON.stringify({ detail: "Simulated expired JWT" }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+    await page.route("**/api/v1/enquiries*", async (route) => {
+      if (!enquiriesForced401 && route.request().method() === "GET") {
+        enquiriesForced401 = true;
+        await route.fulfill({
+          status: 401,
+          contentType: "application/json",
+          body: JSON.stringify({ detail: "Simulated expired JWT" }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    await page.locator("header").getByRole("link", { name: "Enquiries" }).click();
+    await expect(page).toHaveURL(/\/account\/enquiries/);
+    await expect(
+      page.getByRole("heading", { name: "My Enquiries & Quotations" })
+    ).toBeVisible();
+    expect(businessesForced401).toBe(true);
+    expect(enquiriesForced401).toBe(true);
+    expect(concurrentRefreshCalls).toBe(1);
+
+    page.off("request", onRefreshReq);
+    await page.unroute("**/api/v1/businesses");
+    await page.unroute("**/api/v1/enquiries*");
+
+    await page.locator("header").getByRole("link", { name: "Ananya Rao" }).click();
+    await expect(page).toHaveURL(/\/account$/);
 
     // Backend Admin RBAC: non-admin receives HTTP 403 from /api/v1/admin/businesses
     const refreshPayload = await refreshOnReloadRes.json();

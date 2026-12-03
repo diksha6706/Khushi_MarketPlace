@@ -34,6 +34,13 @@ from app.models.diamond import (
     LabName,
 )
 from app.models.document import Document, DocumentType
+from app.models.order import Order, OrderPaymentStatus, OrderStatus
+from app.models.payment import (
+    PaymentAttempt,
+    PaymentAttemptStatus,
+    PaymentRefund,
+    PaymentWebhookEvent,
+)
 from app.models.supplier import SupplierProfile, SupplierVerificationStatus
 from app.models.user import PlatformRole, RefreshToken, User, UserStatus
 from tests.conftest import (
@@ -374,6 +381,15 @@ def test_alembic_migration_roundtrip_on_isolated_schema():
             "diamonds",
             "diamond_certifications",
             "diamond_media",
+            "diamond_enquiries",
+            "diamond_quotations",
+            "orders",
+            "supplier_orders",
+            "order_items",
+            "inventory_reservations",
+            "payment_attempts",
+            "payment_webhook_events",
+            "payment_refunds",
             "audit_logs",
             "refresh_tokens",
         }.issubset(tables_after_up)
@@ -385,6 +401,15 @@ def test_alembic_migration_roundtrip_on_isolated_schema():
         command.upgrade(alembic_cfg, "head")
         tables_after_reup = set(inspect(engine).get_table_names(schema=isolated_schema))
         assert "diamonds" in tables_after_reup
+        assert "diamond_enquiries" in tables_after_reup
+        assert "diamond_quotations" in tables_after_reup
+        assert "orders" in tables_after_reup
+        assert "supplier_orders" in tables_after_reup
+        assert "order_items" in tables_after_reup
+        assert "inventory_reservations" in tables_after_reup
+        assert "payment_attempts" in tables_after_reup
+        assert "payment_webhook_events" in tables_after_reup
+        assert "payment_refunds" in tables_after_reup
         assert "users" in tables_after_reup
     finally:
         if prev_pgoptions is None:
@@ -394,3 +419,141 @@ def test_alembic_migration_roundtrip_on_isolated_schema():
         with engine.begin() as conn:
             conn.execute(text(f"DROP SCHEMA IF EXISTS {isolated_schema} CASCADE"))
         engine.dispose()
+
+
+def test_stage_5_2_2_payment_table_constraints(db_session):
+    """Verify uq_payment_attempt_single_in_flight (incl. authorized), uq_webhook_provider_event, and uq_refund_attempt_reason."""
+    buyer = User(
+        email="pay_db_buyer@khushi.in",
+        password_hash=hash_password("Pass12345"),
+        full_name="Pay Constraint Buyer",
+        role=PlatformRole.CUSTOMER,
+    )
+    db_session.add(buyer)
+    db_session.flush()
+
+    now = datetime.now(UTC)
+    order = Order(
+        order_number="KH-ORD-CONSTR1",
+        buyer_user_id=buyer.id,
+        idempotency_key="constr-ord-1234",
+        request_fingerprint="a" * 64,
+        currency="INR",
+        subtotal_amount=Decimal("100000.00"),
+        tax_amount=Decimal("0.00"),
+        total_amount=Decimal("100000.00"),
+        order_status=OrderStatus.PENDING_PAYMENT,
+        payment_status=OrderPaymentStatus.UNPAID,
+        shipping_snapshot={"city": "Mumbai"},
+        reservation_expires_at=now + timedelta(minutes=15),
+    )
+    db_session.add(order)
+    db_session.flush()
+
+    # 1. Failed attempt does NOT block a subsequent in-flight attempt
+    failed_attempt = PaymentAttempt(
+        order_id=order.id,
+        buyer_user_id=buyer.id,
+        provider="sandbox",
+        idempotency_key="att-fail-1",
+        request_fingerprint="b" * 64,
+        currency="INR",
+        amount=Decimal("100000.00"),
+        status=PaymentAttemptStatus.FAILED,
+        initiated_at=now,
+        expires_at=now + timedelta(minutes=15),
+        failed_at=now,
+    )
+    db_session.add(failed_attempt)
+    db_session.flush()
+
+    # 2. Authorized attempt occupies the single-in-flight partial unique index
+    auth_attempt = PaymentAttempt(
+        order_id=order.id,
+        buyer_user_id=buyer.id,
+        provider="sandbox",
+        idempotency_key="att-auth-2",
+        request_fingerprint="b" * 64,
+        currency="INR",
+        amount=Decimal("100000.00"),
+        status=PaymentAttemptStatus.AUTHORIZED,
+        provider_order_id="sbx_ord_1",
+        provider_payment_id="sbx_pay_1",
+        initiated_at=now,
+        expires_at=now + timedelta(minutes=15),
+        authorized_at=now,
+    )
+    db_session.add(auth_attempt)
+    db_session.commit()
+
+    # Second initiated attempt for same order must fail uq_payment_attempt_single_in_flight
+    dup_in_flight = PaymentAttempt(
+        order_id=order.id,
+        buyer_user_id=buyer.id,
+        provider="sandbox",
+        idempotency_key="att-init-3",
+        request_fingerprint="b" * 64,
+        currency="INR",
+        amount=Decimal("100000.00"),
+        status=PaymentAttemptStatus.INITIATED,
+        initiated_at=now,
+        expires_at=now + timedelta(minutes=15),
+    )
+    db_session.add(dup_in_flight)
+    with pytest.raises(IntegrityError):
+        db_session.commit()
+    db_session.rollback()
+
+    # 3. Duplicate (provider, provider_event_id) webhook event rejected by DB constraint
+    ev1 = PaymentWebhookEvent(
+        provider="sandbox",
+        provider_event_id="evt_unique_1",
+        event_type="payment.captured",
+        signature_verified=True,
+        payload_sha256="c" * 64,
+        sanitized_payload={"event": "payment.captured"},
+        received_at=now,
+    )
+    db_session.add(ev1)
+    db_session.commit()
+
+    ev2 = PaymentWebhookEvent(
+        provider="sandbox",
+        provider_event_id="evt_unique_1",
+        event_type="payment.captured",
+        signature_verified=True,
+        payload_sha256="c" * 64,
+        sanitized_payload={"event": "payment.captured"},
+        received_at=now,
+    )
+    db_session.add(ev2)
+    with pytest.raises(IntegrityError):
+        db_session.commit()
+    db_session.rollback()
+
+    # 4. Duplicate (payment_attempt_id, reason) refund rejected by uq_refund_attempt_reason
+    ref1 = PaymentRefund(
+        order_id=order.id,
+        payment_attempt_id=auth_attempt.id,
+        provider="sandbox",
+        idempotency_key="refund-key-1",
+        currency="INR",
+        amount=Decimal("100000.00"),
+        reason="late_capture_after_expiry",
+    )
+    db_session.add(ref1)
+    db_session.commit()
+
+    ref2 = PaymentRefund(
+        order_id=order.id,
+        payment_attempt_id=auth_attempt.id,
+        provider="sandbox",
+        idempotency_key="refund-key-2",
+        currency="INR",
+        amount=Decimal("100000.00"),
+        reason="late_capture_after_expiry",
+    )
+    db_session.add(ref2)
+    with pytest.raises(IntegrityError):
+        db_session.commit()
+    db_session.rollback()

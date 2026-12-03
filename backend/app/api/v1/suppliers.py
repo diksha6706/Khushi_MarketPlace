@@ -3,6 +3,7 @@
 import uuid
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
+from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
 from app.api.deps import (
@@ -12,7 +13,11 @@ from app.api.deps import (
 )
 from app.core.config import Settings, get_settings
 from app.core.database import get_db
-from app.core.storage import S3StorageService, get_storage_service
+from app.core.storage import (
+    S3StorageService,
+    get_storage_service,
+    read_bounded_upload_bytes,
+)
 from app.models.business import (
     BusinessAccount,
     BusinessMembership,
@@ -22,6 +27,7 @@ from app.models.supplier import SupplierDocumentType
 from app.models.user import User
 from app.schemas.supplier import (
     SupplierDetailOut,
+    SupplierDocumentDeleteResponse,
     SupplierDocumentDownloadResponse,
     SupplierDocumentOut,
     SupplierProfileOut,
@@ -91,7 +97,7 @@ def get_profile(
     status_code=status.HTTP_201_CREATED,
     summary="Upload a supplier-specific KYC document to MinIO/S3 (Owner or Manager)",
 )
-async def upload_kyc_document(
+def upload_kyc_document(
     request: Request,
     document_type: SupplierDocumentType = Form(...),
     file: UploadFile = File(...),
@@ -108,7 +114,7 @@ async def upload_kyc_document(
 ) -> SupplierDocumentOut:
     """Validate and upload a private supplier KYC document."""
     business, _ = context
-    content = await file.read(settings.MAX_DOCUMENT_SIZE_BYTES + 1)
+    content = read_bounded_upload_bytes(file, settings.MAX_DOCUMENT_SIZE_BYTES)
     doc = supplier_service.upload_supplier_kyc_document(
         db,
         business=business,
@@ -122,6 +128,37 @@ async def upload_kyc_document(
         ip_address=request.client.host if request.client else None,
     )
     return SupplierDocumentOut.model_validate(doc)
+
+
+@router.delete(
+    "/businesses/{business_id}/documents/{document_id}",
+    response_model=SupplierDocumentDeleteResponse,
+    summary="Delete a supplier KYC document while editable (Owner or Manager)",
+)
+def delete_kyc_document(
+    document_id: uuid.UUID,
+    request: Request,
+    context: tuple[BusinessAccount, BusinessMembership] = Depends(
+        require_business_roles(
+            BusinessMembershipRole.OWNER,
+            BusinessMembershipRole.MANAGER,
+        )
+    ),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    storage: S3StorageService = Depends(get_storage_service),
+) -> JSONResponse:
+    """Delete supplier KYC metadata first, then safely clean up private object storage."""
+    business, _ = context
+    result, http_status = supplier_service.delete_supplier_kyc_document(
+        db,
+        business=business,
+        document_id=document_id,
+        actor=current_user,
+        storage=storage,
+        ip_address=request.client.host if request.client else None,
+    )
+    return JSONResponse(status_code=http_status, content=result.model_dump(mode="json"))
 
 
 @router.post(

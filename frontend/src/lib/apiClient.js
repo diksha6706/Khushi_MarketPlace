@@ -108,44 +108,6 @@ export async function apiRequest(path, options = {}) {
   return payload;
 }
 
-/**
- * Fetch live backend health status from FastAPI /api/v1/health.
- */
-export async function fetchApiHealth() {
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 8000);
-  try {
-    const response = await fetch(`${API_BASE_URL}/health`, {
-      method: "GET",
-      headers: { Accept: "application/json" },
-      signal: controller.signal,
-      cache: "no-store",
-    });
-
-    const payload = await response.json().catch(() => null);
-    if (!response.ok || !payload) {
-      return {
-        ok: false,
-        status: payload?.status || "unhealthy",
-        database: payload?.database || "disconnected",
-      };
-    }
-
-    return {
-      ok: true,
-      ...payload,
-    };
-  } catch {
-    return {
-      ok: false,
-      status: "unhealthy",
-      database: "disconnected",
-    };
-  } finally {
-    clearTimeout(timeoutId);
-  }
-}
-
 export function registerAccount(data) {
   return apiRequest("/auth/register", { method: "POST", body: data });
 }
@@ -201,33 +163,174 @@ export function removeBusinessMember(businessId, membershipId, accessToken) {
   });
 }
 
+function appendMultiParam(searchParams, key, rawValue) {
+  const values = Array.isArray(rawValue)
+    ? rawValue
+    : rawValue !== undefined && rawValue !== null && rawValue !== ""
+      ? [rawValue]
+      : [];
+  for (const item of values) {
+    if (item !== undefined && item !== null && String(item).trim() !== "") {
+      searchParams.append(key, String(item).trim());
+    }
+  }
+}
+
 /**
  * Fetch published diamonds from the existing read-only public catalogue API.
- * Gracefully supports optional origin_type, shape, sort_by, and page_size filters.
+ * Supports full multi-value filters, numeric ranges, search, sorting, pagination, and abort signals.
  */
-export async function fetchPublicDiamonds(params = {}) {
+export async function fetchPublicDiamonds(params = {}, options = {}) {
   const searchParams = new URLSearchParams();
+  if (params.q && String(params.q).trim()) {
+    searchParams.set("q", String(params.q).trim());
+  }
   if (params.origin_type) searchParams.set("origin_type", params.origin_type);
-  if (params.shape) searchParams.set("shape", params.shape);
-  if (params.sort_by) searchParams.set("sort_by", params.sort_by);
+
+  for (const multiKey of [
+    "shape",
+    "color",
+    "clarity",
+    "cut",
+    "polish",
+    "symmetry",
+    "fluorescence",
+    "lab_name",
+  ]) {
+    appendMultiParam(searchParams, multiKey, params[multiKey]);
+  }
+
+  for (const scalarKey of [
+    "min_carat",
+    "max_carat",
+    "min_price",
+    "max_price",
+    "sort_by",
+  ]) {
+    if (
+      params[scalarKey] !== undefined &&
+      params[scalarKey] !== null &&
+      String(params[scalarKey]).trim() !== ""
+    ) {
+      searchParams.set(scalarKey, String(params[scalarKey]).trim());
+    }
+  }
+
   if (params.page) searchParams.set("page", String(params.page));
   if (params.page_size) searchParams.set("page_size", String(params.page_size));
 
   const query = searchParams.toString();
   const path = query ? `/diamonds?${query}` : "/diamonds";
 
-  const response = await fetch(`${API_BASE_URL}${path}`, {
-    method: "GET",
-    headers: { Accept: "application/json" },
-    cache: "no-store",
-  });
+  const { signal: externalSignal, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS } = options;
+  const controller = new AbortController();
+  let timedOut = false;
+  const onExternalAbort = () => controller.abort();
+
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+
+  const timeoutId =
+    timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeoutMs)
+      : null;
+
+  let response;
+  try {
+    response = await fetch(`${API_BASE_URL}${path}`, {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      signal: controller.signal,
+      cache: "no-store",
+    });
+  } catch (err) {
+    if (err?.name === "AbortError") {
+      if (timedOut) {
+        const timeoutErr = new Error(
+          "Request timed out. Please check your connection and try again."
+        );
+        timeoutErr.isTimeout = true;
+        throw timeoutErr;
+      }
+      const abortErr = new Error("Catalogue request cancelled.");
+      abortErr.isAbort = true;
+      throw abortErr;
+    }
+    throw err;
+  } finally {
+    if (timeoutId !== null) clearTimeout(timeoutId);
+    if (externalSignal) {
+      externalSignal.removeEventListener("abort", onExternalAbort);
+    }
+  }
 
   const payload = await response.json().catch(() => null);
   if (!response.ok || !payload) {
-    throw new Error(
+    const error = new Error(
       extractErrorMessage(payload, "Unable to load published diamond catalogue.")
     );
+    error.status = response.status;
+    throw error;
   }
 
   return payload;
+}
+
+/**
+ * Fetch public detail for a single published, available diamond from an approved supplier.
+ */
+export async function fetchPublicDiamondDetail(diamondId) {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), DEFAULT_REQUEST_TIMEOUT_MS);
+  try {
+    const response = await fetch(
+      `${API_BASE_URL}/diamonds/${encodeURIComponent(diamondId)}`,
+      {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        signal: controller.signal,
+        cache: "no-store",
+      }
+    );
+    const payload = await response.json().catch(() => null);
+    if (!response.ok || !payload) {
+      const error = new Error(
+        extractErrorMessage(payload, "Diamond listing not found or unavailable.")
+      );
+      error.status = response.status;
+      throw error;
+    }
+    return payload;
+  } catch (err) {
+    if (err?.name === "AbortError") {
+      const timeoutErr = new Error(
+        "Request timed out while loading diamond details."
+      );
+      timeoutErr.isTimeout = true;
+      throw timeoutErr;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+export async function fetchPublicDiamondMediaUrl(diamondId, mediaId) {
+  return apiRequest(
+    `/diamonds/${encodeURIComponent(diamondId)}/media/${encodeURIComponent(mediaId)}/url`
+  );
+}
+
+export async function fetchPublicDiamondCertUrl(diamondId, certId) {
+  return apiRequest(
+    `/diamonds/${encodeURIComponent(diamondId)}/certifications/${encodeURIComponent(certId)}/url`
+  );
 }

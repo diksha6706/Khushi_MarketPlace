@@ -1,6 +1,7 @@
 """Business account, onboarding workflow, membership, and admin review service."""
 
 from datetime import UTC, datetime
+import math
 import uuid
 
 from fastapi import HTTPException, status
@@ -18,6 +19,7 @@ from app.models.business import (
 from app.models.document import Document, DocumentReviewStatus
 from app.models.user import PlatformRole, User, UserStatus
 from app.schemas.business import (
+    AdminBusinessListResponse,
     AdminBusinessReviewRequest,
     AuditLogOut,
     BusinessAccountOut,
@@ -375,8 +377,10 @@ def list_businesses_for_admin(
     db: Session,
     *,
     onboarding_status: OnboardingStatus | None = None,
-) -> list[BusinessAccountOut]:
-    """List business onboarding applications for admin review."""
+    page: int = 1,
+    page_size: int = 20,
+) -> AdminBusinessListResponse:
+    """List business onboarding applications for admin review with pagination."""
     doc_counts_subq = (
         select(
             Document.business_account_id,
@@ -393,20 +397,38 @@ def list_businesses_for_admin(
         doc_counts_subq,
         doc_counts_subq.c.business_account_id == BusinessAccount.id,
     )
+    count_stmt = select(func.count(BusinessAccount.id))
 
     if onboarding_status is not None:
         stmt = stmt.where(BusinessAccount.onboarding_status == onboarding_status)
+        count_stmt = count_stmt.where(
+            BusinessAccount.onboarding_status == onboarding_status
+        )
 
-    stmt = stmt.order_by(
-        BusinessAccount.submitted_at.desc().nullslast(),
-        BusinessAccount.created_at.desc(),
+    total = int(db.scalar(count_stmt) or 0)
+    total_pages = max(1, math.ceil(total / page_size))
+
+    stmt = (
+        stmt.order_by(
+            BusinessAccount.submitted_at.desc().nullslast(),
+            BusinessAccount.created_at.desc(),
+            BusinessAccount.id.asc(),
+        )
+        .offset((page - 1) * page_size)
+        .limit(page_size)
     )
 
     rows = db.execute(stmt).all()
-    return [
-        _to_business_out(business, document_count=int(doc_count or 0))
-        for business, doc_count in rows
-    ]
+    return AdminBusinessListResponse(
+        items=[
+            _to_business_out(business, document_count=int(doc_count or 0))
+            for business, doc_count in rows
+        ],
+        total=total,
+        page=page,
+        page_size=page_size,
+        total_pages=total_pages,
+    )
 
 
 def review_business_onboarding(

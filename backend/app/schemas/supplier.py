@@ -64,7 +64,10 @@ class SupplierProfileOut(BaseModel):
     tax_id: str | None
     contact_email: str | None
     contact_phone: str | None
+    address_line1: str | None = None
     city: str | None
+    state: str | None = None
+    postal_code: str | None = None
     country: str
     years_in_business: int | None
     specialties: str | None
@@ -99,6 +102,15 @@ class SupplierDocumentDownloadResponse(BaseModel):
     mime_type: str
 
 
+class SupplierDocumentDeleteResponse(BaseModel):
+    """Explicit deletion result reporting DB commit and storage cleanup outcome."""
+
+    document_id: uuid.UUID
+    db_deleted: bool = True
+    storage_deleted: bool
+    warning: str | None = None
+
+
 class AdminSupplierReviewRequest(BaseModel):
     """Admin approval, rejection, or suspension decision for a supplier."""
 
@@ -113,3 +125,13 @@ class AdminSupplierReviewRequest(BaseModel):
                     "A clear status_reason (at least 5 characters) is required when rejecting or suspending."
                 )
         return self
+
+
+class AdminSupplierListResponse(BaseModel):
+    """Paginated list of supplier verification applications for admin review."""
+
+    items: list[SupplierProfileOut]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int

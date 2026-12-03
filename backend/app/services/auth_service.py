@@ -1,10 +1,11 @@
 """Authentication, session management, and refresh token rotation service."""
 
+import math
 import uuid
 from datetime import UTC, datetime, timedelta
 
 from fastapi import HTTPException, status
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -18,7 +19,7 @@ from app.core.security import (
     verify_password,
 )
 from app.models.user import PlatformRole, RefreshToken, User, UserStatus
-from app.schemas.auth import RegisterRequest
+from app.schemas.auth import AdminUserListResponse, RegisterRequest, UserPublic
 
 
 def _ensure_utc(dt: datetime) -> datetime:
@@ -242,3 +243,29 @@ def update_user_status(
         revoke_all_user_tokens(db, user_id=user.id)
 
     return user
+
+
+def list_users_for_admin(
+    db: Session,
+    *,
+    page: int = 1,
+    page_size: int = 20,
+) -> AdminUserListResponse:
+    """Return a paginated, deterministically ordered list of platform users."""
+    total = int(db.scalar(select(func.count(User.id))) or 0)
+    total_pages = max(1, math.ceil(total / page_size))
+
+    users = db.scalars(
+        select(User)
+        .order_by(User.created_at.desc(), User.id.asc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    ).all()
+
+    return AdminUserListResponse(
+        items=[UserPublic.model_validate(user) for user in users],
+        total=total,
+        page=page,
+        page_size=page_size,
+        total_pages=total_pages,
+    )

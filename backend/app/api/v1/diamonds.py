@@ -14,6 +14,7 @@ from fastapi import (
     UploadFile,
     status,
 )
+from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
 from app.api.deps import (
@@ -22,7 +23,12 @@ from app.api.deps import (
 )
 from app.core.config import Settings, get_settings
 from app.core.database import get_db
-from app.core.storage import S3StorageService, get_storage_service
+from app.core.storage import (
+    S3StorageService,
+    get_optional_storage_service,
+    get_storage_service,
+    read_bounded_upload_bytes,
+)
 from app.models.business import (
     BusinessAccount,
     BusinessMembership,
@@ -41,6 +47,7 @@ from app.models.diamond import (
 )
 from app.models.user import User
 from app.schemas.diamond import (
+    DiamondAssetDeleteResponse,
     DiamondAvailabilityRequest,
     DiamondCertificationCreate,
     DiamondCertificationOut,
@@ -49,6 +56,8 @@ from app.schemas.diamond import (
     DiamondMediaOut,
     DiamondOut,
     DiamondUpdateRequest,
+    PublicDiamondListResponse,
+    PublicDiamondOut,
     SignedAssetUrlResponse,
 )
 from app.services import diamond_service
@@ -56,18 +65,12 @@ from app.services import diamond_service
 router = APIRouter(tags=["diamonds"])
 
 
-def _optional_storage(settings: Settings = Depends(get_settings)) -> S3StorageService | None:
-    if not settings.S3_ACCESS_KEY or not settings.S3_SECRET_KEY:
-        return None
-    return S3StorageService(settings=settings)
-
-
 # --- Public Diamond Catalogue ---
 
 
 @router.get(
     "/diamonds",
-    response_model=DiamondListResponse,
+    response_model=PublicDiamondListResponse,
     summary="Search, filter, sort, and paginate published diamonds",
 )
 def search_catalogue(
@@ -94,8 +97,8 @@ def search_catalogue(
     include_demo: bool = Query(default=False),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
-    storage: S3StorageService | None = Depends(_optional_storage),
-) -> DiamondListResponse:
+    storage: S3StorageService | None = Depends(get_optional_storage_service),
+) -> PublicDiamondListResponse:
     """Public catalogue returning only Published stones from Approved suppliers."""
     if min_carat is not None and max_carat is not None and min_carat > max_carat:
         raise HTTPException(
@@ -134,18 +137,23 @@ def search_catalogue(
 
 @router.get(
     "/diamonds/{diamond_id}",
-    response_model=DiamondOut,
+    response_model=PublicDiamondOut,
     summary="View a published diamond with specifications, certifications, and media",
 )
 def get_catalogue_diamond(
     diamond_id: uuid.UUID,
+    include_demo: bool = Query(default=False),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
-    storage: S3StorageService | None = Depends(_optional_storage),
-) -> DiamondOut:
+    storage: S3StorageService | None = Depends(get_optional_storage_service),
+) -> PublicDiamondOut:
     """Fetch a single published diamond from an approved supplier."""
     return diamond_service.get_public_diamond(
-        db, diamond_id=diamond_id, settings=settings, storage=storage
+        db,
+        diamond_id=diamond_id,
+        settings=settings,
+        storage=storage,
+        include_demo=include_demo,
     )
 
 
@@ -157,6 +165,7 @@ def get_catalogue_diamond(
 def get_media_url(
     diamond_id: uuid.UUID,
     media_id: uuid.UUID,
+    include_demo: bool = Query(default=False),
     db: Session = Depends(get_db),
     storage: S3StorageService = Depends(get_storage_service),
     settings: Settings = Depends(get_settings),
@@ -167,6 +176,7 @@ def get_media_url(
         media_id=media_id,
         storage=storage,
         settings=settings,
+        include_demo=include_demo,
     )
 
 
@@ -178,6 +188,7 @@ def get_media_url(
 def get_cert_url(
     diamond_id: uuid.UUID,
     cert_id: uuid.UUID,
+    include_demo: bool = Query(default=False),
     db: Session = Depends(get_db),
     storage: S3StorageService = Depends(get_storage_service),
     settings: Settings = Depends(get_settings),
@@ -188,6 +199,7 @@ def get_cert_url(
         cert_id=cert_id,
         storage=storage,
         settings=settings,
+        include_demo=include_demo,
     )
 
 
@@ -229,6 +241,8 @@ def create_supplier_diamond(
 )
 def list_supplier_inventory(
     listing_status: DiamondListingStatus | None = Query(default=None),
+    origin_type: DiamondOrigin | None = Query(default=None),
+    q: str | None = Query(default=None, max_length=120),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=50),
     context: tuple[BusinessAccount, BusinessMembership] = Depends(
@@ -245,9 +259,157 @@ def list_supplier_inventory(
         db,
         business=business,
         listing_status=listing_status,
+        origin_type=origin_type,
+        q=q,
         page=page,
         page_size=page_size,
     )
+
+
+@router.get(
+    "/suppliers/businesses/{business_id}/diamonds/{diamond_id}",
+    response_model=DiamondOut,
+    summary="Get a single diamond belonging to an approved supplier",
+)
+def get_supplier_diamond(
+    diamond_id: uuid.UUID,
+    context: tuple[BusinessAccount, BusinessMembership] = Depends(
+        require_business_roles(
+            BusinessMembershipRole.OWNER,
+            BusinessMembershipRole.MANAGER,
+            BusinessMembershipRole.BUYER,
+        )
+    ),
+    db: Session = Depends(get_db),
+) -> DiamondOut:
+    business, _ = context
+    return diamond_service.get_supplier_diamond_detail(
+        db,
+        business=business,
+        diamond_id=diamond_id,
+    )
+
+
+@router.get(
+    "/suppliers/businesses/{business_id}/diamonds/{diamond_id}/media/{media_id}/url",
+    response_model=SignedAssetUrlResponse,
+    summary="Get signed URL for a supplier's own diamond media (Owner or Manager)",
+)
+def get_supplier_media_url(
+    diamond_id: uuid.UUID,
+    media_id: uuid.UUID,
+    context: tuple[BusinessAccount, BusinessMembership] = Depends(
+        require_business_roles(
+            BusinessMembershipRole.OWNER,
+            BusinessMembershipRole.MANAGER,
+        )
+    ),
+    db: Session = Depends(get_db),
+    storage: S3StorageService = Depends(get_storage_service),
+    settings: Settings = Depends(get_settings),
+) -> SignedAssetUrlResponse:
+    business, _ = context
+    return diamond_service.get_supplier_diamond_media_signed_url(
+        db,
+        business=business,
+        diamond_id=diamond_id,
+        media_id=media_id,
+        storage=storage,
+        settings=settings,
+    )
+
+
+@router.get(
+    "/suppliers/businesses/{business_id}/diamonds/{diamond_id}/certifications/{cert_id}/url",
+    response_model=SignedAssetUrlResponse,
+    summary="Get signed URL for a supplier's own private certificate file (Owner or Manager)",
+)
+def get_supplier_cert_url(
+    diamond_id: uuid.UUID,
+    cert_id: uuid.UUID,
+    context: tuple[BusinessAccount, BusinessMembership] = Depends(
+        require_business_roles(
+            BusinessMembershipRole.OWNER,
+            BusinessMembershipRole.MANAGER,
+        )
+    ),
+    db: Session = Depends(get_db),
+    storage: S3StorageService = Depends(get_storage_service),
+    settings: Settings = Depends(get_settings),
+) -> SignedAssetUrlResponse:
+    business, _ = context
+    return diamond_service.get_supplier_diamond_cert_signed_url(
+        db,
+        business=business,
+        diamond_id=diamond_id,
+        cert_id=cert_id,
+        storage=storage,
+        settings=settings,
+    )
+
+
+@router.delete(
+    "/suppliers/businesses/{business_id}/diamonds/{diamond_id}/media/{media_id}",
+    response_model=DiamondAssetDeleteResponse,
+    summary="Delete a Draft or Rejected diamond media item (Owner or Manager)",
+)
+def delete_supplier_media(
+    diamond_id: uuid.UUID,
+    media_id: uuid.UUID,
+    request: Request,
+    context: tuple[BusinessAccount, BusinessMembership] = Depends(
+        require_business_roles(
+            BusinessMembershipRole.OWNER,
+            BusinessMembershipRole.MANAGER,
+        )
+    ),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    storage: S3StorageService = Depends(get_storage_service),
+) -> JSONResponse:
+    business, _ = context
+    result, http_status = diamond_service.delete_diamond_media(
+        db,
+        business=business,
+        diamond_id=diamond_id,
+        media_id=media_id,
+        actor=current_user,
+        storage=storage,
+        ip_address=request.client.host if request.client else None,
+    )
+    return JSONResponse(status_code=http_status, content=result.model_dump(mode="json"))
+
+
+@router.delete(
+    "/suppliers/businesses/{business_id}/diamonds/{diamond_id}/certifications/{cert_id}",
+    response_model=DiamondAssetDeleteResponse,
+    summary="Delete a Draft or Rejected diamond certification (Owner or Manager)",
+)
+def delete_supplier_certification(
+    diamond_id: uuid.UUID,
+    cert_id: uuid.UUID,
+    request: Request,
+    context: tuple[BusinessAccount, BusinessMembership] = Depends(
+        require_business_roles(
+            BusinessMembershipRole.OWNER,
+            BusinessMembershipRole.MANAGER,
+        )
+    ),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    storage: S3StorageService = Depends(get_storage_service),
+) -> JSONResponse:
+    business, _ = context
+    result, http_status = diamond_service.delete_diamond_certification(
+        db,
+        business=business,
+        diamond_id=diamond_id,
+        cert_id=cert_id,
+        actor=current_user,
+        storage=storage,
+        ip_address=request.client.host if request.client else None,
+    )
+    return JSONResponse(status_code=http_status, content=result.model_dump(mode="json"))
 
 
 @router.patch(
@@ -314,7 +476,7 @@ def attach_certification(
     response_model=DiamondCertificationOut,
     summary="Upload a private certificate PDF/image file for a diamond certification",
 )
-async def upload_certification_file(
+def upload_certification_file(
     diamond_id: uuid.UUID,
     cert_id: uuid.UUID,
     request: Request,
@@ -331,7 +493,7 @@ async def upload_certification_file(
     settings: Settings = Depends(get_settings),
 ) -> DiamondCertificationOut:
     business, _ = context
-    content = await file.read(settings.MAX_DOCUMENT_SIZE_BYTES + 1)
+    content = read_bounded_upload_bytes(file, settings.MAX_DOCUMENT_SIZE_BYTES)
     return diamond_service.upload_certification_file(
         db,
         business=business,
@@ -353,7 +515,7 @@ async def upload_certification_file(
     status_code=status.HTTP_201_CREATED,
     summary="Upload a diamond image or video to private MinIO/S3 storage",
 )
-async def upload_media(
+def upload_media(
     diamond_id: uuid.UUID,
     request: Request,
     media_type: DiamondMediaType = Form(...),
@@ -377,7 +539,7 @@ async def upload_media(
         if media_type == DiamondMediaType.IMAGE
         else settings.MAX_MEDIA_VIDEO_SIZE_BYTES
     )
-    content = await file.read(max_bytes + 1)
+    content = read_bounded_upload_bytes(file, max_bytes)
     return diamond_service.upload_diamond_media(
         db,
         business=business,

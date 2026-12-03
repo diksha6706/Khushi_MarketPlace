@@ -6,23 +6,26 @@ test.describe("Homepage rendering, navigation, hero slider, and responsive layou
     runTestDbAction("reset");
   });
 
-  test("renders all major luxury sections, live health badge, and valid images", async ({
+  test("renders all major luxury sections without anonymous refresh/health noise, lazy-loads hero slides, and displays valid images", async ({
     page,
   }) => {
     const consoleErrors = [];
+    const authRefreshRequests = [];
+    const publicHealthRequests = [];
     page.on("pageerror", (err) => {
       consoleErrors.push(err.message);
     });
     page.on("console", (msg) => {
       if (msg.type() === "error") {
-        const url = msg.location()?.url || "";
-        const text = msg.text();
-        const isExpectedUnauthRefresh =
-          url.endsWith("/api/v1/auth/refresh") &&
-          text.includes("401 (Unauthorized)");
-        if (!isExpectedUnauthRefresh) {
-          consoleErrors.push(`${text} (${url})`);
-        }
+        consoleErrors.push(`${msg.text()} (${msg.location()?.url || ""})`);
+      }
+    });
+    page.on("request", (req) => {
+      if (req.url().endsWith("/api/v1/auth/refresh")) {
+        authRefreshRequests.push(req.url());
+      }
+      if (req.url().endsWith("/api/v1/health")) {
+        publicHealthRequests.push(req.url());
       }
     });
 
@@ -39,10 +42,18 @@ test.describe("Homepage rendering, navigation, hero slider, and responsive layou
     await expect(page.locator("footer")).toBeVisible();
 
     await expect(
-      page.getByText(/API Healthy · PostgreSQL connected · INR/i)
+      page.getByText(/Admin-Moderated Listings · Verified Suppliers/i)
     ).toBeVisible();
+    await expect(page.getByText(/API Healthy/i)).toBeHidden();
 
-    // Scroll through sections so lazy-loaded Next.js images load, then verify every image is valid
+    // Anonymous home visit must not fire blind /auth/refresh or /health requests
+    expect(authRefreshRequests).toEqual([]);
+    expect(publicHealthRequests).toEqual([]);
+
+    // Initially only the active hero slide image is mounted (slides 2 & 3 defer loading)
+    await expect(page.locator("#hero img")).toHaveCount(1);
+
+    // Verify all mounted images complete cleanly
     const imgs = page.locator("main img");
     const imgCount = await imgs.count();
     expect(imgCount).toBeGreaterThan(0);

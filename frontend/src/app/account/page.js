@@ -232,16 +232,26 @@ export default function AccountPage() {
               </p>
             </div>
 
-            <button
-              type="button"
-              onClick={async () => {
-                await signOut();
-                router.push("/auth/login");
-              }}
-              className="border border-khushi-charcoal px-5 py-2.5 text-xs uppercase tracking-[0.18em] text-khushi-charcoal transition hover:bg-khushi-charcoal hover:text-khushi-ivory"
-            >
-              Sign Out
-            </button>
+            <div className="flex flex-wrap gap-3">
+              {user.role === "customer" && (
+                <Link
+                  href="/account/enquiries"
+                  className="border border-khushi-gold px-5 py-2.5 text-xs uppercase tracking-[0.18em] text-khushi-charcoal transition hover:bg-khushi-ivory"
+                >
+                  My Enquiries &amp; Quotes
+                </Link>
+              )}
+              <button
+                type="button"
+                onClick={async () => {
+                  await signOut();
+                  router.push("/auth/login");
+                }}
+                className="border border-khushi-charcoal px-5 py-2.5 text-xs uppercase tracking-[0.18em] text-khushi-charcoal transition hover:bg-khushi-charcoal hover:text-khushi-ivory"
+              >
+                Sign Out
+              </button>
+            </div>
           </section>
 
           {errorMessage && (
@@ -305,13 +315,29 @@ export default function AccountPage() {
               )}
 
               {selectedBusiness && (
-                <div className="mt-4">
+                <div className="mt-4 space-y-2">
                   <Link
                     href={`/account/onboarding?businessId=${selectedBusiness.id}`}
                     className="inline-block w-full border border-khushi-gold px-4 py-2.5 text-center text-xs uppercase tracking-[0.16em] text-khushi-charcoal transition hover:bg-khushi-ivory"
                   >
                     Manage Onboarding &amp; Documents
                   </Link>
+                  {selectedBusiness.account_type === "supplier" && (
+                    <>
+                      <Link
+                        href={`/supplier?businessId=${selectedBusiness.id}`}
+                        className="inline-block w-full border border-khushi-charcoal bg-khushi-charcoal px-4 py-2.5 text-center text-xs uppercase tracking-[0.16em] text-khushi-ivory transition hover:bg-khushi-charcoal/90"
+                      >
+                        Supplier Verification Portal
+                      </Link>
+                      <Link
+                        href={`/supplier/inventory?businessId=${selectedBusiness.id}`}
+                        className="inline-block w-full border border-khushi-gold px-4 py-2.5 text-center text-xs uppercase tracking-[0.16em] text-khushi-charcoal transition hover:bg-khushi-ivory"
+                      >
+                        Manage Diamond Inventory
+                      </Link>
+                    </>
+                  )}
                 </div>
               )}
 

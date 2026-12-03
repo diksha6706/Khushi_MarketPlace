@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime
 from decimal import Decimal, ROUND_HALF_UP
+import logging
 import math
 import uuid
 
@@ -37,6 +38,7 @@ from app.schemas.business import AuditLogOut
 from app.schemas.diamond import (
     AdminDiamondModerationRequest,
     DiamondAdminDetailOut,
+    DiamondAssetDeleteResponse,
     DiamondCertificationCreate,
     DiamondCertificationOut,
     DiamondCreateRequest,
@@ -44,10 +46,97 @@ from app.schemas.diamond import (
     DiamondMediaOut,
     DiamondOut,
     DiamondUpdateRequest,
+    PublicDiamondListResponse,
+    PublicDiamondOut,
     SignedAssetUrlResponse,
 )
 from app.services.audit_service import list_entity_audit_logs, record_audit_event
 from app.services.supplier_service import require_approved_supplier_profile
+
+logger = logging.getLogger("khushi.diamonds")
+
+
+def _escape_like_term(raw: str) -> str:
+    escaped = (
+        raw.strip()
+        .replace("\\", "\\\\")
+        .replace("%", "\\%")
+        .replace("_", "\\_")
+    )
+    return f"%{escaped}%"
+
+
+def _safe_delete_storage_after_commit(
+    db: Session,
+    *,
+    asset_type: str,
+    asset_id: uuid.UUID,
+    diamond_id: uuid.UUID,
+    storage_key: str | None,
+    actor_id: uuid.UUID,
+    storage: S3StorageService,
+    ip_address: str | None = None,
+) -> tuple[DiamondAssetDeleteResponse, int]:
+    """Delete private S3 object after DB commit; log orphan and return 202 if cleanup fails."""
+    if not storage_key:
+        return (
+            DiamondAssetDeleteResponse(
+                asset_id=asset_id,
+                db_deleted=True,
+                storage_deleted=True,
+                warning=None,
+            ),
+            status.HTTP_200_OK,
+        )
+
+    try:
+        storage.delete_object(storage_key=storage_key)
+    except Exception as exc:
+        logger.error(
+            "Orphaned S3 object after diamond %s DB deletion storage_key=%s asset_id=%s diamond_id=%s error=%s",
+            asset_type,
+            storage_key,
+            asset_id,
+            diamond_id,
+            exc,
+        )
+        record_audit_event(
+            db,
+            actor_user_id=actor_id,
+            action="diamond_asset_storage_orphan_logged",
+            entity_type="diamond",
+            entity_id=diamond_id,
+            details={
+                "asset_type": asset_type,
+                "asset_id": str(asset_id),
+                "storage_key": storage_key,
+                "error": exc.__class__.__name__,
+            },
+            ip_address=ip_address,
+        )
+        db.commit()
+        return (
+            DiamondAssetDeleteResponse(
+                asset_id=asset_id,
+                db_deleted=True,
+                storage_deleted=False,
+                warning=(
+                    "Asset record was deleted, but object storage cleanup failed; "
+                    "the orphaned key has been logged for deferred cleanup."
+                ),
+            ),
+            status.HTTP_202_ACCEPTED,
+        )
+
+    return (
+        DiamondAssetDeleteResponse(
+            asset_id=asset_id,
+            db_deleted=True,
+            storage_deleted=True,
+            warning=None,
+        ),
+        status.HTTP_200_OK,
+    )
 
 
 def _compute_total_price(carat: Decimal, price_per_carat: Decimal) -> Decimal:
@@ -149,6 +238,7 @@ def _to_diamond_out(
         price_per_carat=diamond.price_per_carat,
         total_price=diamond.total_price,
         quantity_available=diamond.quantity_available,
+        sellable_quantity=max(0, diamond.quantity_available - diamond.quantity_reserved),
         is_available=diamond.is_available,
         listing_status=diamond.listing_status,
         moderation_reason=diamond.moderation_reason,
@@ -167,13 +257,62 @@ def _to_diamond_out(
     )
 
 
+def _to_public_diamond_out(
+    diamond: Diamond,
+    supplier_profile: SupplierProfile,
+    storage: S3StorageService | None = None,
+    settings: Settings | None = None,
+) -> PublicDiamondOut:
+    """Serialize published diamond with public sellable stock only (no internal reservation details)."""
+    sellable_quantity = max(0, diamond.quantity_available - diamond.quantity_reserved)
+    return PublicDiamondOut(
+        id=diamond.id,
+        supplier_profile_id=diamond.supplier_profile_id,
+        supplier_display_name=supplier_profile.display_name,
+        supplier_origin_hub=supplier_profile.origin_hub,
+        sku=diamond.sku,
+        title=diamond.title,
+        description=diamond.description,
+        origin_type=diamond.origin_type,
+        shape=diamond.shape,
+        carat=diamond.carat,
+        color=diamond.color,
+        clarity=diamond.clarity,
+        cut=diamond.cut,
+        polish=diamond.polish,
+        symmetry=diamond.symmetry,
+        fluorescence=diamond.fluorescence,
+        measurements_mm=diamond.measurements_mm,
+        table_pct=diamond.table_pct,
+        depth_pct=diamond.depth_pct,
+        currency=diamond.currency,
+        price_per_carat=diamond.price_per_carat,
+        total_price=diamond.total_price,
+        quantity_available=sellable_quantity,
+        is_available=bool(diamond.is_available and sellable_quantity > 0),
+        listing_status=diamond.listing_status,
+        published_at=diamond.published_at,
+        certifications=[
+            _to_cert_out(c, storage=storage, settings=settings)
+            for c in diamond.certifications
+        ],
+        media=[
+            _to_media_out(m, storage=storage, settings=settings)
+            for m in diamond.media
+        ],
+        created_at=diamond.created_at,
+        updated_at=diamond.updated_at,
+    )
+
+
 def _get_supplier_diamond(
     db: Session,
     *,
     supplier_profile_id: uuid.UUID,
     diamond_id: uuid.UUID,
+    for_update: bool = False,
 ) -> Diamond:
-    diamond = db.scalar(
+    stmt = (
         select(Diamond)
         .options(
             selectinload(Diamond.certifications),
@@ -184,6 +323,9 @@ def _get_supplier_diamond(
             Diamond.supplier_profile_id == supplier_profile_id,
         )
     )
+    if for_update:
+        stmt = stmt.with_for_update(of=Diamond)
+    diamond = db.scalar(stmt)
     if diamond is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -305,7 +447,7 @@ def update_diamond(
     """Update a Draft or Rejected diamond listing."""
     supplier_profile = require_approved_supplier_profile(db, business=business)
     diamond = _get_supplier_diamond(
-        db, supplier_profile_id=supplier_profile.id, diamond_id=diamond_id
+        db, supplier_profile_id=supplier_profile.id, diamond_id=diamond_id, for_update=True
     )
     _ensure_diamond_editable(diamond)
 
@@ -327,6 +469,15 @@ def update_diamond(
     ):
         diamond.total_price = _compute_total_price(
             diamond.carat, diamond.price_per_carat
+        )
+
+    if diamond.quantity_available < diamond.quantity_reserved:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"Available quantity ({diamond.quantity_available}) cannot be below "
+                f"active reserved inventory ({diamond.quantity_reserved})."
+            ),
         )
 
     record_audit_event(
@@ -576,9 +727,15 @@ def submit_diamond_for_moderation(
     """Submit a Draft or Rejected diamond listing for admin moderation."""
     supplier_profile = require_approved_supplier_profile(db, business=business)
     diamond = _get_supplier_diamond(
-        db, supplier_profile_id=supplier_profile.id, diamond_id=diamond_id
+        db, supplier_profile_id=supplier_profile.id, diamond_id=diamond_id, for_update=True
     )
     _ensure_diamond_editable(diamond)
+
+    if diamond.total_price <= Decimal("0"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Listing total_price must be greater than zero before submission.",
+        )
 
     if len(diamond.certifications) < 1:
         raise HTTPException(
@@ -618,7 +775,7 @@ def toggle_diamond_availability(
     """Toggle a moderated listing between Published and Unavailable."""
     supplier_profile = require_approved_supplier_profile(db, business=business)
     diamond = _get_supplier_diamond(
-        db, supplier_profile_id=supplier_profile.id, diamond_id=diamond_id
+        db, supplier_profile_id=supplier_profile.id, diamond_id=diamond_id, for_update=True
     )
 
     if diamond.listing_status not in (
@@ -628,6 +785,12 @@ def toggle_diamond_availability(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Only published or unavailable listings can toggle availability.",
+        )
+
+    if is_available and (diamond.quantity_available - diamond.quantity_reserved) <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot mark listing available when sellable stock is zero.",
         )
 
     diamond.is_available = is_available
@@ -659,6 +822,8 @@ def list_supplier_diamonds(
     *,
     business: BusinessAccount,
     listing_status: DiamondListingStatus | None = None,
+    origin_type: DiamondOrigin | None = None,
+    q: str | None = None,
     page: int = 1,
     page_size: int = 20,
 ) -> DiamondListResponse:
@@ -681,6 +846,19 @@ def list_supplier_diamonds(
         stmt = stmt.where(Diamond.listing_status == listing_status)
         count_stmt = count_stmt.where(Diamond.listing_status == listing_status)
 
+    if origin_type is not None:
+        stmt = stmt.where(Diamond.origin_type == origin_type)
+        count_stmt = count_stmt.where(Diamond.origin_type == origin_type)
+
+    if q and q.strip():
+        term = _escape_like_term(q)
+        search_clause = or_(
+            Diamond.title.ilike(term, escape="\\"),
+            Diamond.sku.ilike(term, escape="\\"),
+        )
+        stmt = stmt.where(search_clause)
+        count_stmt = count_stmt.where(search_clause)
+
     total = int(db.scalar(count_stmt) or 0)
     total_pages = max(1, math.ceil(total / page_size))
 
@@ -699,10 +877,238 @@ def list_supplier_diamonds(
     )
 
 
+def get_supplier_diamond_detail(
+    db: Session,
+    *,
+    business: BusinessAccount,
+    diamond_id: uuid.UUID,
+) -> DiamondOut:
+    """Return a single diamond owned by the supplier business (metadata only)."""
+    supplier_profile = require_approved_supplier_profile(db, business=business)
+    diamond = _get_supplier_diamond(
+        db, supplier_profile_id=supplier_profile.id, diamond_id=diamond_id
+    )
+    return _to_diamond_out(diamond, supplier_profile)
+
+
+def get_supplier_diamond_media_signed_url(
+    db: Session,
+    *,
+    business: BusinessAccount,
+    diamond_id: uuid.UUID,
+    media_id: uuid.UUID,
+    storage: S3StorageService,
+    settings: Settings,
+) -> SignedAssetUrlResponse:
+    """Issue short-lived presigned URL for an approved supplier's own diamond media."""
+    supplier_profile = require_approved_supplier_profile(db, business=business)
+    _get_supplier_diamond(
+        db, supplier_profile_id=supplier_profile.id, diamond_id=diamond_id
+    )
+    media = db.scalar(
+        select(DiamondMedia).where(
+            DiamondMedia.id == media_id,
+            DiamondMedia.diamond_id == diamond_id,
+        )
+    )
+    if media is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Diamond media not found.",
+        )
+    url = storage.generate_presigned_download_url(
+        storage_key=media.storage_key,
+        filename=media.original_filename,
+        content_type=media.mime_type,
+        expires_in=settings.PRESIGNED_URL_EXPIRE_SECONDS,
+    )
+    return SignedAssetUrlResponse(
+        url=url,
+        expires_in=settings.PRESIGNED_URL_EXPIRE_SECONDS,
+        filename=media.original_filename,
+        mime_type=media.mime_type,
+    )
+
+
+def get_supplier_diamond_cert_signed_url(
+    db: Session,
+    *,
+    business: BusinessAccount,
+    diamond_id: uuid.UUID,
+    cert_id: uuid.UUID,
+    storage: S3StorageService,
+    settings: Settings,
+) -> SignedAssetUrlResponse:
+    """Issue short-lived presigned URL for an approved supplier's own certificate file."""
+    supplier_profile = require_approved_supplier_profile(db, business=business)
+    _get_supplier_diamond(
+        db, supplier_profile_id=supplier_profile.id, diamond_id=diamond_id
+    )
+    cert = db.scalar(
+        select(DiamondCertification).where(
+            DiamondCertification.id == cert_id,
+            DiamondCertification.diamond_id == diamond_id,
+        )
+    )
+    if cert is None or not cert.certificate_storage_key:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Diamond certification file not found.",
+        )
+    url = storage.generate_presigned_download_url(
+        storage_key=cert.certificate_storage_key,
+        filename=cert.certificate_filename or "certificate.pdf",
+        content_type=cert.certificate_mime_type or "application/pdf",
+        expires_in=settings.PRESIGNED_URL_EXPIRE_SECONDS,
+    )
+    return SignedAssetUrlResponse(
+        url=url,
+        expires_in=settings.PRESIGNED_URL_EXPIRE_SECONDS,
+        filename=cert.certificate_filename or "certificate.pdf",
+        mime_type=cert.certificate_mime_type or "application/pdf",
+    )
+
+
+def delete_diamond_media(
+    db: Session,
+    *,
+    business: BusinessAccount,
+    diamond_id: uuid.UUID,
+    media_id: uuid.UUID,
+    actor: User,
+    storage: S3StorageService,
+    ip_address: str | None = None,
+) -> tuple[DiamondAssetDeleteResponse, int]:
+    """Delete a Draft/Rejected diamond media item (DB commit before storage cleanup)."""
+    supplier_profile = require_approved_supplier_profile(db, business=business)
+    diamond = _get_supplier_diamond(
+        db, supplier_profile_id=supplier_profile.id, diamond_id=diamond_id
+    )
+    _ensure_diamond_editable(diamond)
+
+    media = db.scalar(
+        select(DiamondMedia).where(
+            DiamondMedia.id == media_id,
+            DiamondMedia.diamond_id == diamond.id,
+        )
+    )
+    if media is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Diamond media not found.",
+        )
+
+    asset_id = media.id
+    storage_key = media.storage_key
+    filename = media.original_filename
+
+    record_audit_event(
+        db,
+        actor_user_id=actor.id,
+        action="diamond_media_deleted",
+        entity_type="diamond",
+        entity_id=diamond.id,
+        details={"media_id": str(asset_id), "filename": filename},
+        ip_address=ip_address,
+    )
+    db.delete(media)
+    db.commit()
+
+    return _safe_delete_storage_after_commit(
+        db,
+        asset_type="media",
+        asset_id=asset_id,
+        diamond_id=diamond.id,
+        storage_key=storage_key,
+        actor_id=actor.id,
+        storage=storage,
+        ip_address=ip_address,
+    )
+
+
+def delete_diamond_certification(
+    db: Session,
+    *,
+    business: BusinessAccount,
+    diamond_id: uuid.UUID,
+    cert_id: uuid.UUID,
+    actor: User,
+    storage: S3StorageService,
+    ip_address: str | None = None,
+) -> tuple[DiamondAssetDeleteResponse, int]:
+    """Delete a Draft/Rejected diamond certification (DB commit before storage cleanup)."""
+    supplier_profile = require_approved_supplier_profile(db, business=business)
+    diamond = _get_supplier_diamond(
+        db, supplier_profile_id=supplier_profile.id, diamond_id=diamond_id
+    )
+    _ensure_diamond_editable(diamond)
+
+    cert = db.scalar(
+        select(DiamondCertification).where(
+            DiamondCertification.id == cert_id,
+            DiamondCertification.diamond_id == diamond.id,
+        )
+    )
+    if cert is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Diamond certification not found.",
+        )
+
+    asset_id = cert.id
+    storage_key = cert.certificate_storage_key
+    lab = cert.lab_name.value
+    cert_no = cert.certificate_number
+
+    record_audit_event(
+        db,
+        actor_user_id=actor.id,
+        action="diamond_certification_deleted",
+        entity_type="diamond",
+        entity_id=diamond.id,
+        details={"certification_id": str(asset_id), "lab": lab, "certificate_number": cert_no},
+        ip_address=ip_address,
+    )
+    db.delete(cert)
+    db.commit()
+
+    return _safe_delete_storage_after_commit(
+        db,
+        asset_type="certification",
+        asset_id=asset_id,
+        diamond_id=diamond.id,
+        storage_key=storage_key,
+        actor_id=actor.id,
+        storage=storage,
+        ip_address=ip_address,
+    )
+
+
+ALLOWED_MODERATION_TRANSITIONS: dict[
+    DiamondListingStatus, set[DiamondListingStatus]
+] = {
+    DiamondListingStatus.PENDING: {
+        DiamondListingStatus.PUBLISHED,
+        DiamondListingStatus.REJECTED,
+        DiamondListingStatus.UNAVAILABLE,
+    },
+    DiamondListingStatus.PUBLISHED: {
+        DiamondListingStatus.UNAVAILABLE,
+        DiamondListingStatus.REJECTED,
+    },
+    DiamondListingStatus.UNAVAILABLE: {
+        DiamondListingStatus.PUBLISHED,
+        DiamondListingStatus.REJECTED,
+    },
+}
+
+
 def list_diamonds_for_admin(
     db: Session,
     *,
     listing_status: DiamondListingStatus | None = None,
+    origin_type: DiamondOrigin | None = None,
+    q: str | None = None,
     page: int = 1,
     page_size: int = 20,
 ) -> DiamondListResponse:
@@ -715,11 +1121,34 @@ def list_diamonds_for_admin(
             selectinload(Diamond.media),
         )
     )
-    count_stmt = select(func.count(Diamond.id))
+    count_stmt = select(func.count(Diamond.id)).join(
+        SupplierProfile, SupplierProfile.id == Diamond.supplier_profile_id
+    )
 
     if listing_status is not None:
         stmt = stmt.where(Diamond.listing_status == listing_status)
         count_stmt = count_stmt.where(Diamond.listing_status == listing_status)
+
+    if origin_type is not None:
+        stmt = stmt.where(Diamond.origin_type == origin_type)
+        count_stmt = count_stmt.where(Diamond.origin_type == origin_type)
+
+    if q and q.strip():
+        term = _escape_like_term(q)
+        cert_match = exists(
+            select(DiamondCertification.id).where(
+                DiamondCertification.diamond_id == Diamond.id,
+                DiamondCertification.certificate_number.ilike(term, escape="\\"),
+            )
+        )
+        search_clause = or_(
+            Diamond.title.ilike(term, escape="\\"),
+            Diamond.sku.ilike(term, escape="\\"),
+            SupplierProfile.display_name.ilike(term, escape="\\"),
+            cert_match,
+        )
+        stmt = stmt.where(search_clause)
+        count_stmt = count_stmt.where(search_clause)
 
     total = int(db.scalar(count_stmt) or 0)
     total_pages = max(1, math.ceil(total / page_size))
@@ -736,6 +1165,74 @@ def list_diamonds_for_admin(
         page=page,
         page_size=page_size,
         total_pages=total_pages,
+    )
+
+
+def get_admin_diamond_media_signed_url(
+    db: Session,
+    *,
+    diamond_id: uuid.UUID,
+    media_id: uuid.UUID,
+    storage: S3StorageService,
+    settings: Settings,
+) -> SignedAssetUrlResponse:
+    """Issue short-lived presigned URL for admin review of any diamond's media."""
+    media = db.scalar(
+        select(DiamondMedia).where(
+            DiamondMedia.id == media_id,
+            DiamondMedia.diamond_id == diamond_id,
+        )
+    )
+    if media is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Diamond media not found.",
+        )
+    url = storage.generate_presigned_download_url(
+        storage_key=media.storage_key,
+        filename=media.original_filename,
+        content_type=media.mime_type,
+        expires_in=settings.PRESIGNED_URL_EXPIRE_SECONDS,
+    )
+    return SignedAssetUrlResponse(
+        url=url,
+        expires_in=settings.PRESIGNED_URL_EXPIRE_SECONDS,
+        filename=media.original_filename,
+        mime_type=media.mime_type,
+    )
+
+
+def get_admin_diamond_cert_signed_url(
+    db: Session,
+    *,
+    diamond_id: uuid.UUID,
+    cert_id: uuid.UUID,
+    storage: S3StorageService,
+    settings: Settings,
+) -> SignedAssetUrlResponse:
+    """Issue short-lived presigned URL for admin review of any diamond certificate file."""
+    cert = db.scalar(
+        select(DiamondCertification).where(
+            DiamondCertification.id == cert_id,
+            DiamondCertification.diamond_id == diamond_id,
+        )
+    )
+    if cert is None or not cert.certificate_storage_key:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Diamond certification file not found.",
+        )
+    url = storage.generate_presigned_download_url(
+        storage_key=cert.certificate_storage_key,
+        filename=cert.certificate_filename or "certificate.pdf",
+        content_type=cert.certificate_mime_type or "application/pdf",
+        expires_in=settings.PRESIGNED_URL_EXPIRE_SECONDS,
+    )
+    return SignedAssetUrlResponse(
+        url=url,
+        expires_in=settings.PRESIGNED_URL_EXPIRE_SECONDS,
+        filename=cert.certificate_filename or "certificate.pdf",
+        mime_type=cert.certificate_mime_type or "application/pdf",
     )
 
 
@@ -804,6 +1301,7 @@ def moderate_diamond(
         select(Diamond, SupplierProfile)
         .join(SupplierProfile, SupplierProfile.id == Diamond.supplier_profile_id)
         .where(Diamond.id == diamond_id)
+        .with_for_update(of=Diamond)
     ).first()
     if row is None:
         raise HTTPException(
@@ -820,17 +1318,37 @@ def moderate_diamond(
             detail="Draft listings must be submitted by the supplier before moderation.",
         )
 
+    if diamond.listing_status == DiamondListingStatus.REJECTED:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Rejected listings must be updated and resubmitted by the supplier before moderation.",
+        )
+
+    if diamond.listing_status == target:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Diamond listing is already {target.value}.",
+        )
+
+    allowed_targets = ALLOWED_MODERATION_TRANSITIONS.get(diamond.listing_status, set())
+    if target not in allowed_targets:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Invalid moderation transition from {diamond.listing_status.value} to {target.value}.",
+        )
+
     if target == DiamondListingStatus.PUBLISHED:
         if supplier_profile.verification_status != SupplierVerificationStatus.APPROVED:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Cannot publish listings belonging to an unapproved or suspended supplier.",
             )
-        diamond.is_available = True
+        diamond.is_available = (diamond.quantity_available - diamond.quantity_reserved) > 0
         diamond.moderation_reason = None
         if diamond.published_at is None:
             diamond.published_at = datetime.now(UTC)
     elif target == DiamondListingStatus.REJECTED:
+        diamond.is_available = False
         diamond.moderation_reason = (
             payload.moderation_reason.strip() if payload.moderation_reason else None
         )
@@ -880,13 +1398,7 @@ def _apply_catalogue_filters(
     max_price: Decimal | None,
 ) -> Select:
     if q and q.strip():
-        escaped = (
-            q.strip()
-            .replace("\\", "\\\\")
-            .replace("%", "\\%")
-            .replace("_", "\\_")
-        )
-        term = f"%{escaped}%"
+        term = _escape_like_term(q)
         cert_match = exists(
             select(DiamondCertification.id).where(
                 DiamondCertification.diamond_id == Diamond.id,
@@ -960,11 +1472,12 @@ def search_public_catalogue(
     page: int = 1,
     page_size: int = 20,
     include_demo: bool = False,
-) -> DiamondListResponse:
+) -> PublicDiamondListResponse:
     """Search published diamonds belonging to approved suppliers."""
     base_conditions = [
         Diamond.listing_status == DiamondListingStatus.PUBLISHED,
         Diamond.is_available.is_(True),
+        (Diamond.quantity_available - Diamond.quantity_reserved) > 0,
         SupplierProfile.verification_status == SupplierVerificationStatus.APPROVED,
         BusinessAccount.is_active.is_(True),
     ]
@@ -1026,9 +1539,9 @@ def search_public_catalogue(
         .limit(page_size)
     ).all()
 
-    return DiamondListResponse(
+    return PublicDiamondListResponse(
         items=[
-            _to_diamond_out(d, sp, storage=storage, settings=settings)
+            _to_public_diamond_out(d, sp, storage=storage, settings=settings)
             for d, sp in rows
         ],
         total=total,
@@ -1044,16 +1557,18 @@ def get_public_diamond(
     diamond_id: uuid.UUID,
     settings: Settings,
     storage: S3StorageService | None = None,
-) -> DiamondOut:
+    include_demo: bool = False,
+) -> PublicDiamondOut:
     """Fetch a single published diamond from an approved supplier."""
     conditions = [
         Diamond.id == diamond_id,
         Diamond.listing_status == DiamondListingStatus.PUBLISHED,
         Diamond.is_available.is_(True),
+        (Diamond.quantity_available - Diamond.quantity_reserved) > 0,
         SupplierProfile.verification_status == SupplierVerificationStatus.APPROVED,
         BusinessAccount.is_active.is_(True),
     ]
-    if settings.APP_ENV.lower() == "production":
+    if settings.APP_ENV.lower() == "production" or not include_demo:
         conditions.append(Diamond.is_demo.is_(False))
 
     row = db.execute(
@@ -1073,7 +1588,9 @@ def get_public_diamond(
         )
 
     diamond, supplier_profile = row
-    return _to_diamond_out(diamond, supplier_profile, storage=storage, settings=settings)
+    return _to_public_diamond_out(
+        diamond, supplier_profile, storage=storage, settings=settings
+    )
 
 
 def get_diamond_media_signed_url(
@@ -1083,6 +1600,7 @@ def get_diamond_media_signed_url(
     media_id: uuid.UUID,
     storage: S3StorageService,
     settings: Settings,
+    include_demo: bool = False,
 ) -> SignedAssetUrlResponse:
     """Return a short-lived presigned URL for a published diamond's media asset."""
     conditions = [
@@ -1090,10 +1608,11 @@ def get_diamond_media_signed_url(
         DiamondMedia.diamond_id == diamond_id,
         Diamond.listing_status == DiamondListingStatus.PUBLISHED,
         Diamond.is_available.is_(True),
+        (Diamond.quantity_available - Diamond.quantity_reserved) > 0,
         SupplierProfile.verification_status == SupplierVerificationStatus.APPROVED,
         BusinessAccount.is_active.is_(True),
     ]
-    if settings.APP_ENV.lower() == "production":
+    if settings.APP_ENV.lower() == "production" or not include_demo:
         conditions.append(Diamond.is_demo.is_(False))
 
     row = db.execute(
@@ -1130,6 +1649,7 @@ def get_diamond_cert_signed_url(
     cert_id: uuid.UUID,
     storage: S3StorageService,
     settings: Settings,
+    include_demo: bool = False,
 ) -> SignedAssetUrlResponse:
     """Return a short-lived presigned URL for a published diamond's certificate file."""
     conditions = [
@@ -1137,10 +1657,11 @@ def get_diamond_cert_signed_url(
         DiamondCertification.diamond_id == diamond_id,
         Diamond.listing_status == DiamondListingStatus.PUBLISHED,
         Diamond.is_available.is_(True),
+        (Diamond.quantity_available - Diamond.quantity_reserved) > 0,
         SupplierProfile.verification_status == SupplierVerificationStatus.APPROVED,
         BusinessAccount.is_active.is_(True),
     ]
-    if settings.APP_ENV.lower() == "production":
+    if settings.APP_ENV.lower() == "production" or not include_demo:
         conditions.append(Diamond.is_demo.is_(False))
 
     row = db.execute(

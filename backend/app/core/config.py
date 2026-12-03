@@ -1,5 +1,6 @@
 """Application configuration loaded from environment variables."""
 
+from decimal import Decimal
 from functools import lru_cache
 from typing import Literal
 from pydantic import field_validator
@@ -21,6 +22,11 @@ class Settings(BaseSettings):
     DEBUG: bool = False
     API_V1_PREFIX: str = "/api/v1"
     DEFAULT_CURRENCY: str = "INR"
+    DEFAULT_COMMISSION_RATE: Decimal = Decimal("0.0250")
+    ORDER_RESERVATION_TTL_MINUTES: int = 15
+    PAYMENT_PROVIDER: Literal["disabled", "sandbox"] | None = None
+    PAYMENT_WEBHOOK_SECRET: str | None = None
+    PAYMENT_WEBHOOK_TOLERANCE_SECONDS: int = 300
 
     DATABASE_URL: str
     CORS_ORIGINS: str = "http://localhost:3000"
@@ -53,6 +59,42 @@ class Settings(BaseSettings):
             raise ValueError("DEFAULT_CURRENCY must be a 3-letter ISO 4217 code.")
         return normalized
 
+    @field_validator("DEFAULT_COMMISSION_RATE")
+    @classmethod
+    def validate_commission_rate(cls, value: Decimal) -> Decimal:
+        if value < Decimal("0") or value >= Decimal("1"):
+            raise ValueError(
+                "DEFAULT_COMMISSION_RATE must be between 0.0000 and 0.9999."
+            )
+        return value.quantize(Decimal("0.0001"))
+
+    @field_validator("ORDER_RESERVATION_TTL_MINUTES")
+    @classmethod
+    def validate_reservation_ttl(cls, value: int) -> int:
+        if value < 1 or value > 1440:
+            raise ValueError(
+                "ORDER_RESERVATION_TTL_MINUTES must be between 1 and 1440."
+            )
+        return value
+
+    @field_validator("PAYMENT_WEBHOOK_TOLERANCE_SECONDS")
+    @classmethod
+    def validate_webhook_tolerance(cls, value: int) -> int:
+        if value < 30 or value > 3600:
+            raise ValueError(
+                "PAYMENT_WEBHOOK_TOLERANCE_SECONDS must be between 30 and 3600."
+            )
+        return value
+
+    @field_validator("PAYMENT_PROVIDER", mode="before")
+    @classmethod
+    def normalize_payment_provider(cls, value):
+        if value is None or value == "":
+            return None
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
+
     @field_validator("JWT_SECRET_KEY")
     @classmethod
     def validate_jwt_secret(cls, value: str) -> str:
@@ -74,6 +116,22 @@ class Settings(BaseSettings):
         return self.APP_ENV.lower() == "production"
 
     @property
+    def payment_provider_effective(self) -> Literal["disabled", "sandbox"]:
+        if self.PAYMENT_PROVIDER is not None:
+            return self.PAYMENT_PROVIDER
+        if self.APP_ENV.strip().lower() == "production":
+            return "disabled"
+        return "sandbox"
+
+    @property
+    def payment_webhook_secret_effective(self) -> str:
+        if self.PAYMENT_WEBHOOK_SECRET and self.PAYMENT_WEBHOOK_SECRET.strip():
+            return self.PAYMENT_WEBHOOK_SECRET.strip()
+        if self.APP_ENV.strip().lower() == "production":
+            return ""
+        return "khushi_dev_only_sandbox_webhook_secret_32chars"
+
+    @property
     def cors_origins_list(self) -> list[str]:
         return [origin.strip() for origin in self.CORS_ORIGINS.split(",") if origin.strip()]
 
@@ -81,6 +139,11 @@ class Settings(BaseSettings):
         """Fail fast at startup when APP_ENV=production has unsafe or incomplete config."""
         if self.APP_ENV.strip().lower() != "production":
             return
+
+        if self.payment_provider_effective == "sandbox":
+            raise ValueError(
+                "Sandbox payment provider cannot be enabled when APP_ENV=production."
+            )
 
         placeholder_markers = (
             "replace_with",

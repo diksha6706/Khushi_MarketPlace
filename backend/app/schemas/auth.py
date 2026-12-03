@@ -71,3 +71,13 @@ class UserStatusUpdateRequest(BaseModel):
     """Admin request to update a user's lifecycle status."""
 
     status: UserStatus
+
+
+class AdminUserListResponse(BaseModel):
+    """Paginated list of platform users for admin oversight."""
+
+    items: list[UserPublic]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int

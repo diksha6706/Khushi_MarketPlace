@@ -24,10 +24,15 @@ def test_production_config_rejects_placeholder_secrets_and_wildcard_cors():
         S3_ACCESS_KEY=None,
         S3_SECRET_KEY=None,
     )
-    # Valid IAM-role production config succeeds
+    # Valid IAM-role production config succeeds (and defaults payment_provider_effective to disabled)
     valid = Settings(**base_prod)
     valid.validate_production_ready()
     assert valid.cookie_secure_effective is True
+    assert valid.payment_provider_effective == "disabled"
+
+    # Production mode must refuse sandbox payment provider
+    with pytest.raises(ValueError):
+        Settings(**{**base_prod, "PAYMENT_PROVIDER": "sandbox"}).validate_production_ready()
 
     # Placeholder JWT secret rejected
     with pytest.raises(ValueError):

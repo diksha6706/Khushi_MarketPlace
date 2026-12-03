@@ -351,7 +351,11 @@ def test_supplier_verification_workflow_and_diamond_privilege_restrictions(
         headers={"Authorization": f"Bearer {admin_token}"},
     )
     assert admin_list.status_code == 200
-    assert len(admin_list.json()) == 1
+    sup_payload = admin_list.json()
+    assert sup_payload["total"] == 1
+    assert sup_payload["page"] == 1
+    assert sup_payload["total_pages"] == 1
+    assert len(sup_payload["items"]) == 1
 
     # Reject without reason -> 422
     assert (

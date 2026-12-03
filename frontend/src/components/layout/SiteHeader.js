@@ -8,7 +8,7 @@ import { useAuth } from "@/context/AuthContext";
 const SECTION_LINKS = [
   { href: "/#categories", label: "Categories" },
   { href: "/#origins", label: "Natural & Lab-Grown" },
-  { href: "/#featured-catalogue", label: "Catalogue" },
+  { href: "/diamonds", label: "Catalogue" },
   { href: "/#trade-exchange", label: "Trade & B2B" },
 ];
 
@@ -70,13 +70,57 @@ export default function SiteHeader() {
               >
                 Onboarding
               </Link>
-              {user?.role === "admin" && (
+              {user?.role === "customer" && (
                 <Link
-                  href="/admin/verifications"
+                  href="/account/enquiries"
                   className="text-khushi-gold transition-colors hover:text-khushi-charcoal"
                 >
-                  Verifications
+                  Enquiries
                 </Link>
+              )}
+              {user?.role === "supplier" && (
+                <>
+                  <Link
+                    href="/supplier"
+                    className="text-khushi-gold transition-colors hover:text-khushi-charcoal"
+                  >
+                    Supplier Portal
+                  </Link>
+                  <Link
+                    href="/supplier/inventory"
+                    className="transition-colors hover:text-khushi-charcoal"
+                  >
+                    Inventory
+                  </Link>
+                  <Link
+                    href="/supplier/enquiries"
+                    className="transition-colors hover:text-khushi-charcoal"
+                  >
+                    Enquiries
+                  </Link>
+                </>
+              )}
+              {user?.role === "admin" && (
+                <>
+                  <Link
+                    href="/admin/verifications"
+                    className="text-khushi-gold transition-colors hover:text-khushi-charcoal"
+                  >
+                    Verifications
+                  </Link>
+                  <Link
+                    href="/admin/diamonds"
+                    className="text-khushi-gold transition-colors hover:text-khushi-charcoal"
+                  >
+                    Diamond Moderation
+                  </Link>
+                  <Link
+                    href="/admin/enquiries"
+                    className="text-khushi-gold transition-colors hover:text-khushi-charcoal"
+                  >
+                    Enquiries
+                  </Link>
+                </>
               )}
               <button
                 type="button"
@@ -168,14 +212,64 @@ export default function SiteHeader() {
                 >
                   Business Onboarding
                 </Link>
-                {user?.role === "admin" && (
+                {user?.role === "customer" && (
                   <Link
-                    href="/admin/verifications"
+                    href="/account/enquiries"
                     onClick={() => setMobileOpen(false)}
                     className="text-xs uppercase tracking-[0.16em] text-khushi-gold"
                   >
-                    Admin Verifications
+                    My Enquiries &amp; Quotes
                   </Link>
+                )}
+                {user?.role === "supplier" && (
+                  <>
+                    <Link
+                      href="/supplier"
+                      onClick={() => setMobileOpen(false)}
+                      className="text-xs uppercase tracking-[0.16em] text-khushi-gold"
+                    >
+                      Supplier Portal
+                    </Link>
+                    <Link
+                      href="/supplier/inventory"
+                      onClick={() => setMobileOpen(false)}
+                      className="text-xs uppercase tracking-[0.16em] text-khushi-charcoal/85"
+                    >
+                      Diamond Inventory
+                    </Link>
+                    <Link
+                      href="/supplier/enquiries"
+                      onClick={() => setMobileOpen(false)}
+                      className="text-xs uppercase tracking-[0.16em] text-khushi-charcoal/85"
+                    >
+                      Enquiries &amp; Quotes
+                    </Link>
+                  </>
+                )}
+                {user?.role === "admin" && (
+                  <>
+                    <Link
+                      href="/admin/verifications"
+                      onClick={() => setMobileOpen(false)}
+                      className="text-xs uppercase tracking-[0.16em] text-khushi-gold"
+                    >
+                      Admin Verifications
+                    </Link>
+                    <Link
+                      href="/admin/diamonds"
+                      onClick={() => setMobileOpen(false)}
+                      className="text-xs uppercase tracking-[0.16em] text-khushi-gold"
+                    >
+                      Diamond Moderation
+                    </Link>
+                    <Link
+                      href="/admin/enquiries"
+                      onClick={() => setMobileOpen(false)}
+                      className="text-xs uppercase tracking-[0.16em] text-khushi-gold"
+                    >
+                      Enquiries &amp; Quotes
+                    </Link>
+                  </>
                 )}
                 <button
                   type="button"

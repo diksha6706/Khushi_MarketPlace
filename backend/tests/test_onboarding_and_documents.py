@@ -315,8 +315,12 @@ def test_end_to_end_business_onboarding_and_admin_verification(client, db_sessio
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert pending.status_code == 200
-        assert len(pending.json()) == 1
-        assert pending.json()[0]["document_count"] == 1
+        pending_payload = pending.json()
+        assert pending_payload["total"] == 1
+        assert pending_payload["page"] == 1
+        assert pending_payload["total_pages"] == 1
+        assert len(pending_payload["items"]) == 1
+        assert pending_payload["items"][0]["document_count"] == 1
 
         # Admin can generate presigned download URL for submitted document
         admin_dl = client.get(

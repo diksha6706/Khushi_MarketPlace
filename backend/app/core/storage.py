@@ -3,12 +3,13 @@
 import hashlib
 import os
 import re
+import threading
 import uuid
 
 import boto3
 from botocore.client import Config
 from botocore.exceptions import BotoCoreError, ClientError
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, UploadFile, status
 
 from app.core.config import Settings, get_settings
 
@@ -33,6 +34,21 @@ def sanitize_filename(filename: str) -> str:
     base = os.path.basename(filename or "document")
     cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", base).strip("._")
     return (cleaned or "document")[:200]
+
+
+def read_bounded_upload_bytes(file: UploadFile, max_size_bytes: int) -> bytes:
+    """Read up to max_size_bytes + 1 synchronously in chunks to preserve size guards."""
+    file.file.seek(0)
+    limit = max_size_bytes + 1
+    chunks: list[bytes] = []
+    total = 0
+    while total < limit:
+        chunk = file.file.read(min(1024 * 1024, limit - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    return b"".join(chunks)
 
 
 def _detect_media_mime(content: bytes, allowed_kind: str) -> tuple[str, str] | None:
@@ -164,6 +180,8 @@ class S3StorageService:
         self.settings = settings
         self.bucket_name = settings.S3_BUCKET_NAME
         self.provider_name = "minio" if settings.S3_ENDPOINT_URL else "s3"
+        self._bucket_lock = threading.Lock()
+        self._bucket_verified = False
 
         if client is not None:
             self._client = client
@@ -207,7 +225,15 @@ class S3StorageService:
                 create_kwargs["CreateBucketConfiguration"] = {
                     "LocationConstraint": self.settings.S3_REGION
                 }
-            self._client.create_bucket(**create_kwargs)
+            try:
+                self._client.create_bucket(**create_kwargs)
+            except ClientError as create_exc:
+                create_code = str(create_exc.response.get("Error", {}).get("Code", ""))
+                if create_code not in {"BucketAlreadyOwnedByYou", "BucketAlreadyExists"}:
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail="Unable to initialize document storage bucket.",
+                    ) from create_exc
 
             if not self.settings.S3_ENDPOINT_URL:
                 self._client.put_public_access_block(
@@ -219,6 +245,16 @@ class S3StorageService:
                         "RestrictPublicBuckets": True,
                     },
                 )
+
+    def _ensure_bucket_once(self) -> None:
+        """Verify/create the private bucket once per worker using double-checked locking."""
+        if self._bucket_verified:
+            return
+        with self._bucket_lock:
+            if self._bucket_verified:
+                return
+            self.ensure_private_bucket()
+            self._bucket_verified = True
 
     def build_storage_key(
         self,
@@ -268,17 +304,28 @@ class S3StorageService:
         content_type: str,
     ) -> None:
         """Upload bytes to the private bucket without public ACLs."""
+        put_kwargs = {
+            "Bucket": self.bucket_name,
+            "Key": storage_key,
+            "Body": content,
+            "ContentType": content_type,
+        }
+        if not self.settings.S3_ENDPOINT_URL:
+            put_kwargs["ServerSideEncryption"] = "AES256"
+
         try:
-            self.ensure_private_bucket()
-            put_kwargs = {
-                "Bucket": self.bucket_name,
-                "Key": storage_key,
-                "Body": content,
-                "ContentType": content_type,
-            }
-            if not self.settings.S3_ENDPOINT_URL:
-                put_kwargs["ServerSideEncryption"] = "AES256"
-            self._client.put_object(**put_kwargs)
+            self._ensure_bucket_once()
+            try:
+                self._client.put_object(**put_kwargs)
+            except ClientError as exc:
+                error_code = str(exc.response.get("Error", {}).get("Code", ""))
+                if error_code != "NoSuchBucket":
+                    raise
+                # Controlled single retry in case the bucket was recreated externally.
+                with self._bucket_lock:
+                    self._bucket_verified = False
+                self._ensure_bucket_once()
+                self._client.put_object(**put_kwargs)
         except HTTPException:
             raise
         except (BotoCoreError, ClientError) as exc:
@@ -351,8 +398,53 @@ class S3StorageService:
             ) from exc
 
 
+_storage_cache_lock = threading.Lock()
+_storage_service_cache: dict[
+    tuple[str | None, str, str | None, str | None, str, int], S3StorageService
+] = {}
+
+
+def clear_storage_service_cache() -> None:
+    """Clear the cached per-worker S3StorageService instances (for tests)."""
+    with _storage_cache_lock:
+        _storage_service_cache.clear()
+
+
 def get_storage_service(
     settings: Settings = Depends(get_settings),
 ) -> S3StorageService:
-    """FastAPI dependency returning configured S3/MinIO storage service."""
-    return S3StorageService(settings=settings)
+    """FastAPI dependency returning a cached per-worker S3/MinIO storage service."""
+    cache_key = (
+        settings.S3_ENDPOINT_URL,
+        settings.S3_BUCKET_NAME,
+        settings.S3_ACCESS_KEY,
+        settings.S3_SECRET_KEY,
+        settings.S3_REGION,
+        settings.PRESIGNED_URL_EXPIRE_SECONDS,
+    )
+    cached = _storage_service_cache.get(cache_key)
+    if cached is not None:
+        return cached
+    with _storage_cache_lock:
+        cached = _storage_service_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        service = S3StorageService(settings=settings)
+        if len(_storage_service_cache) >= 8:
+            _storage_service_cache.clear()
+        _storage_service_cache[cache_key] = service
+        return service
+
+
+def get_optional_storage_service(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+) -> S3StorageService | None:
+    """Return overridden or configured storage service when available, else None."""
+    override = request.app.dependency_overrides.get(get_storage_service)
+    if override is not None:
+        return override()
+    try:
+        return get_storage_service(settings=settings)
+    except HTTPException:
+        return None

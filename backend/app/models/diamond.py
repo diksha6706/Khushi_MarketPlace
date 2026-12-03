@@ -6,6 +6,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from sqlalchemy import (
     Boolean,
+    CheckConstraint,
     Date,
     DateTime,
     Enum,
@@ -132,6 +133,18 @@ class Diamond(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     __tablename__ = "diamonds"
     __table_args__ = (
         UniqueConstraint("supplier_profile_id", "sku", name="uq_diamond_supplier_sku"),
+        CheckConstraint(
+            "quantity_available >= 0",
+            name="ck_diamond_quantity_available_non_neg",
+        ),
+        CheckConstraint(
+            "quantity_reserved >= 0",
+            name="ck_diamond_quantity_reserved_non_neg",
+        ),
+        CheckConstraint(
+            "quantity_reserved <= quantity_available",
+            name="ck_diamond_reserved_lte_available",
+        ),
         Index(
             "ix_diamonds_catalogue_search",
             "listing_status",
@@ -260,6 +273,7 @@ class Diamond(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     price_per_carat: Mapped[Decimal] = mapped_column(Numeric(14, 4), nullable=False)
     total_price: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False, index=True)
     quantity_available: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    quantity_reserved: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     is_available: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, index=True)
 
     listing_status: Mapped[DiamondListingStatus] = mapped_column(

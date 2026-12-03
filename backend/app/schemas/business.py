@@ -224,3 +224,13 @@ class AdminBusinessReviewRequest(BaseModel):
                     "A clear rejection_reason (at least 5 characters) is required when rejecting."
                 )
         return self
+
+
+class AdminBusinessListResponse(BaseModel):
+    """Paginated list of business onboarding applications for admin review."""
+
+    items: list[BusinessAccountOut]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int

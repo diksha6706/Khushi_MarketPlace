@@ -12,7 +12,11 @@ from app.api.deps import (
 )
 from app.core.config import Settings, get_settings
 from app.core.database import get_db
-from app.core.storage import S3StorageService, get_storage_service
+from app.core.storage import (
+    S3StorageService,
+    get_storage_service,
+    read_bounded_upload_bytes,
+)
 from app.models.business import (
     BusinessAccount,
     BusinessMembership,
@@ -32,7 +36,7 @@ router = APIRouter(tags=["documents"])
     status_code=status.HTTP_201_CREATED,
     summary="Upload a private onboarding document to MinIO/S3 (Owner or Manager)",
 )
-async def upload_document(
+def upload_document(
     request: Request,
     document_type: DocumentType = Form(...),
     file: UploadFile = File(...),
@@ -50,7 +54,7 @@ async def upload_document(
     """Validate and upload a business document to private S3/MinIO storage."""
     business, _ = context
     # Read bounded bytes (+1 byte to detect oversized payloads cleanly)
-    content = await file.read(settings.MAX_DOCUMENT_SIZE_BYTES + 1)
+    content = read_bounded_upload_bytes(file, settings.MAX_DOCUMENT_SIZE_BYTES)
     doc = document_service.upload_business_document(
         db,
         business=business,

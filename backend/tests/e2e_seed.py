@@ -65,6 +65,15 @@ def reset_test_db() -> None:
         conn.execute(
             text(
                 "TRUNCATE TABLE "
+                "payment_refunds, "
+                "payment_webhook_events, "
+                "payment_attempts, "
+                "inventory_reservations, "
+                "order_items, "
+                "supplier_orders, "
+                "orders, "
+                "diamond_quotations, "
+                "diamond_enquiries, "
                 "diamond_media, "
                 "diamond_certifications, "
                 "diamonds, "
@@ -210,10 +219,129 @@ def seed_published_diamonds() -> None:
         db.commit()
 
 
+def seed_supplier_inventory_fixtures() -> None:
+    """Seed an approved supplier with 1 Published Natural and 1 Rejected Lab-Grown diamond."""
+    _verify_live_db_name()
+    with TestSessionLocal() as db:
+        sup_user = User(
+            email="supplier.e2e@khushi.in",
+            password_hash=hash_password("SupE2EPass1"),
+            full_name="Mehta Atelier",
+            role=PlatformRole.SUPPLIER,
+            status=UserStatus.ACTIVE,
+            is_email_verified=True,
+        )
+        db.add(sup_user)
+        db.flush()
+
+        biz = BusinessAccount(
+            account_type=BusinessType.SUPPLIER,
+            legal_name="Mehta Atelier Diamond House LLP",
+            country="IN",
+            default_currency="INR",
+            onboarding_status=OnboardingStatus.APPROVED,
+            is_active=True,
+        )
+        db.add(biz)
+        db.flush()
+
+        db.add(
+            BusinessMembership(
+                business_account_id=biz.id,
+                user_id=sup_user.id,
+                member_role=BusinessMembershipRole.OWNER,
+                status=MembershipStatus.ACTIVE,
+                added_by_user_id=sup_user.id,
+            )
+        )
+
+        profile = SupplierProfile(
+            business_account_id=biz.id,
+            display_name="Mehta Atelier",
+            origin_hub="Mumbai BDB",
+            verification_status=SupplierVerificationStatus.APPROVED,
+            submitted_at=datetime.now(UTC),
+            reviewed_at=datetime.now(UTC),
+        )
+        db.add(profile)
+        db.flush()
+
+        pub_stone = Diamond(
+            supplier_profile_id=profile.id,
+            created_by_user_id=sup_user.id,
+            sku="E2E-NAT-01",
+            title="1.52ct D VVS1 Round Brilliant",
+            origin_type=DiamondOrigin.NATURAL,
+            shape=DiamondShape.ROUND,
+            carat=Decimal("1.520"),
+            color=DiamondColor.D,
+            clarity=DiamondClarity.VVS1,
+            cut=DiamondGrade.IDEAL,
+            polish=DiamondGrade.EXCELLENT,
+            symmetry=DiamondGrade.EXCELLENT,
+            fluorescence=DiamondFluorescence.NONE,
+            currency="INR",
+            price_per_carat=Decimal("425000.0000"),
+            total_price=Decimal("646000.00"),
+            quantity_available=1,
+            is_available=True,
+            listing_status=DiamondListingStatus.PUBLISHED,
+            published_at=datetime.now(UTC),
+            is_demo=False,
+        )
+        rej_stone = Diamond(
+            supplier_profile_id=profile.id,
+            created_by_user_id=sup_user.id,
+            sku="E2E-LAB-02",
+            title="2.10ct E IF Emerald Cut",
+            origin_type=DiamondOrigin.LAB_GROWN,
+            shape=DiamondShape.EMERALD,
+            carat=Decimal("2.100"),
+            color=DiamondColor.E,
+            clarity=DiamondClarity.IF,
+            polish=DiamondGrade.EXCELLENT,
+            symmetry=DiamondGrade.EXCELLENT,
+            fluorescence=DiamondFluorescence.NONE,
+            currency="INR",
+            price_per_carat=Decimal("90000.0000"),
+            total_price=Decimal("189000.00"),
+            quantity_available=1,
+            is_available=True,
+            listing_status=DiamondListingStatus.REJECTED,
+            moderation_reason="Please attach higher-resolution IGI certificate PDF.",
+            is_demo=False,
+        )
+        db.add_all([pub_stone, rej_stone])
+        db.flush()
+
+        db.add_all(
+            [
+                DiamondCertification(
+                    diamond_id=pub_stone.id,
+                    lab_name=LabName.GIA,
+                    certificate_number="GIA-E2E-1001",
+                ),
+                DiamondCertification(
+                    diamond_id=rej_stone.id,
+                    lab_name=LabName.IGI,
+                    certificate_number="IGI-E2E-2002",
+                ),
+            ]
+        )
+        db.commit()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "action", choices=["reset", "seed-admin", "ensure-admin", "seed-catalogue"]
+        "action",
+        choices=[
+            "reset",
+            "seed-admin",
+            "ensure-admin",
+            "seed-catalogue",
+            "seed-supplier-inventory",
+        ],
     )
     args = parser.parse_args()
 
@@ -227,6 +355,9 @@ def main() -> None:
     elif args.action == "seed-catalogue":
         reset_test_db()
         seed_published_diamonds()
+    elif args.action == "seed-supplier-inventory":
+        reset_test_db()
+        seed_supplier_inventory_fixtures()
 
 
 if __name__ == "__main__":

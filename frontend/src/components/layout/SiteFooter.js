@@ -1,5 +1,4 @@
 import Link from "next/link";
-import SystemHealthBadge from "@/components/ui/SystemHealthBadge";
 
 export default function SiteFooter() {
   return (
@@ -82,15 +81,15 @@ export default function SiteFooter() {
 
         <div>
           <p className="text-[11px] uppercase tracking-[0.2em] text-khushi-gold">
-            Governance &amp; Status
+            Governance &amp; Provenance
           </p>
           <p className="mt-4 text-xs leading-relaxed text-khushi-charcoal/70">
             Private document custody via signed URLs. Exact INR-first decimal
             accounting.
           </p>
-          <div className="mt-4">
-            <SystemHealthBadge />
-          </div>
+          <p className="mt-3 text-[11px] uppercase tracking-[0.16em] text-khushi-charcoal/65">
+            Admin-Moderated Listings · Verified Suppliers
+          </p>
         </div>
       </div>
 

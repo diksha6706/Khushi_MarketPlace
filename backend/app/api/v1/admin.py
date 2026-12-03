@@ -3,34 +3,42 @@
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, require_roles
 from app.core.config import Settings, get_settings
 from app.core.database import get_db
-from app.core.storage import S3StorageService
+from app.core.storage import S3StorageService, get_storage_service
 from app.models.business import BusinessAccount, OnboardingStatus
-from app.models.diamond import DiamondListingStatus
+from app.models.diamond import DiamondListingStatus, DiamondOrigin
+from app.models.enquiry import EnquiryStatus
 from app.models.supplier import SupplierProfile, SupplierVerificationStatus
 from app.models.user import PlatformRole, User
-from app.schemas.auth import UserPublic, UserStatusUpdateRequest
+from app.schemas.auth import AdminUserListResponse, UserPublic, UserStatusUpdateRequest
 from app.schemas.business import (
+    AdminBusinessListResponse,
     AdminBusinessReviewRequest,
-    BusinessAccountOut,
     BusinessOnboardingDetailOut,
 )
 from app.schemas.diamond import (
     AdminDiamondModerationRequest,
     DiamondAdminDetailOut,
     DiamondListResponse,
+    SignedAssetUrlResponse,
 )
+from app.schemas.enquiry import AdminEnquiryDetailOut, EnquiryListResponse
 from app.schemas.supplier import (
+    AdminSupplierListResponse,
     AdminSupplierReviewRequest,
     SupplierDetailOut,
-    SupplierProfileOut,
 )
-from app.services import auth_service, business_service, diamond_service, supplier_service
+from app.services import (
+    auth_service,
+    business_service,
+    diamond_service,
+    enquiry_service,
+    supplier_service,
+)
 
 router = APIRouter(
     prefix="/admin",
@@ -41,13 +49,16 @@ router = APIRouter(
 
 @router.get(
     "/users",
-    response_model=list[UserPublic],
-    summary="List platform users (Admin only)",
+    response_model=AdminUserListResponse,
+    summary="List platform users with pagination (Admin only)",
 )
-def list_users(db: Session = Depends(get_db)) -> list[UserPublic]:
-    """List users without exposing sensitive credentials."""
-    users = db.scalars(select(User).order_by(User.created_at.desc())).all()
-    return [UserPublic.model_validate(user) for user in users]
+def list_users(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=50),
+    db: Session = Depends(get_db),
+) -> AdminUserListResponse:
+    """List users cleanly with deterministic pagination and without sensitive credentials."""
+    return auth_service.list_users_for_admin(db, page=page, page_size=page_size)
 
 
 @router.patch(
@@ -71,16 +82,21 @@ def update_user_status(
 
 @router.get(
     "/businesses",
-    response_model=list[BusinessAccountOut],
+    response_model=AdminBusinessListResponse,
     summary="List business onboarding applications for admin verification",
 )
 def list_business_applications(
     onboarding_status: OnboardingStatus | None = Query(default=None),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=50),
     db: Session = Depends(get_db),
-) -> list[BusinessAccountOut]:
-    """List all business accounts optionally filtered by onboarding status."""
+) -> AdminBusinessListResponse:
+    """List paginated business accounts optionally filtered by onboarding status."""
     return business_service.list_businesses_for_admin(
-        db, onboarding_status=onboarding_status
+        db,
+        onboarding_status=onboarding_status,
+        page=page,
+        page_size=page_size,
     )
 
 
@@ -130,15 +146,20 @@ def review_business_application(
 
 @router.get(
     "/suppliers",
-    response_model=list[SupplierProfileOut],
+    response_model=AdminSupplierListResponse,
     summary="List supplier verification applications (Admin only)",
 )
 def list_supplier_applications(
     verification_status: SupplierVerificationStatus | None = Query(default=None),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=50),
     db: Session = Depends(get_db),
-) -> list[SupplierProfileOut]:
+) -> AdminSupplierListResponse:
     return supplier_service.list_suppliers_for_admin(
-        db, verification_status=verification_status
+        db,
+        verification_status=verification_status,
+        page=page,
+        page_size=page_size,
     )
 
 
@@ -191,6 +212,8 @@ def review_supplier_application(
 )
 def list_moderation_diamonds(
     listing_status: DiamondListingStatus | None = Query(default=None),
+    origin_type: DiamondOrigin | None = Query(default=None),
+    q: str | None = Query(default=None, max_length=120),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=50),
     db: Session = Depends(get_db),
@@ -198,6 +221,8 @@ def list_moderation_diamonds(
     return diamond_service.list_diamonds_for_admin(
         db,
         listing_status=listing_status,
+        origin_type=origin_type,
+        q=q,
         page=page,
         page_size=page_size,
     )
@@ -211,15 +236,49 @@ def list_moderation_diamonds(
 def get_moderation_diamond_detail(
     diamond_id: uuid.UUID,
     db: Session = Depends(get_db),
-    settings: Settings = Depends(get_settings),
 ) -> DiamondAdminDetailOut:
-    storage = (
-        S3StorageService(settings=settings)
-        if settings.S3_ACCESS_KEY and settings.S3_SECRET_KEY
-        else None
+    return diamond_service.get_diamond_admin_detail(db, diamond_id=diamond_id)
+
+
+@router.get(
+    "/diamonds/{diamond_id}/media/{media_id}/url",
+    response_model=SignedAssetUrlResponse,
+    summary="Generate short-lived signed URL for admin review of diamond media",
+)
+def get_moderation_media_url(
+    diamond_id: uuid.UUID,
+    media_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    storage: S3StorageService = Depends(get_storage_service),
+    settings: Settings = Depends(get_settings),
+) -> SignedAssetUrlResponse:
+    return diamond_service.get_admin_diamond_media_signed_url(
+        db,
+        diamond_id=diamond_id,
+        media_id=media_id,
+        storage=storage,
+        settings=settings,
     )
-    return diamond_service.get_diamond_admin_detail(
-        db, diamond_id=diamond_id, storage=storage, settings=settings
+
+
+@router.get(
+    "/diamonds/{diamond_id}/certifications/{cert_id}/url",
+    response_model=SignedAssetUrlResponse,
+    summary="Generate short-lived signed URL for admin review of diamond certificate file",
+)
+def get_moderation_cert_url(
+    diamond_id: uuid.UUID,
+    cert_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    storage: S3StorageService = Depends(get_storage_service),
+    settings: Settings = Depends(get_settings),
+) -> SignedAssetUrlResponse:
+    return diamond_service.get_admin_diamond_cert_signed_url(
+        db,
+        diamond_id=diamond_id,
+        cert_id=cert_id,
+        storage=storage,
+        settings=settings,
     )
 
 
@@ -242,3 +301,39 @@ def moderate_diamond_listing(
         payload=payload,
         ip_address=request.client.host if request.client else None,
     )
+
+
+# --- Enquiry & Quotation Oversight (Read-Only) ---
+
+
+@router.get(
+    "/enquiries",
+    response_model=EnquiryListResponse,
+    summary="List platform diamond enquiries and active quotations (Admin only)",
+)
+def list_admin_enquiries(
+    status_filter: EnquiryStatus | None = Query(default=None, alias="status"),
+    q: str | None = Query(default=None, max_length=120),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=50),
+    db: Session = Depends(get_db),
+) -> EnquiryListResponse:
+    return enquiry_service.list_enquiries_for_admin(
+        db,
+        status_filter=status_filter,
+        q=q,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.get(
+    "/enquiries/{enquiry_id}",
+    response_model=AdminEnquiryDetailOut,
+    summary="Inspect enquiry, quotation history, and audit log (Admin only)",
+)
+def get_admin_enquiry_detail(
+    enquiry_id: uuid.UUID,
+    db: Session = Depends(get_db),
+) -> AdminEnquiryDetailOut:
+    return enquiry_service.get_enquiry_admin_detail(db, enquiry_id=enquiry_id)

@@ -46,8 +46,15 @@ const HERO_SLIDES = [
 
 export default function HeroSlider() {
   const [activeIndex, setActiveIndex] = useState(0);
+  const [loadedSlides, setLoadedSlides] = useState([0]);
   const [isPaused, setIsPaused] = useState(false);
   const [prefersReducedMotion, setPrefersReducedMotion] = useState(false);
+
+  useEffect(() => {
+    setLoadedSlides((prev) =>
+      prev.includes(activeIndex) ? prev : [...prev, activeIndex]
+    );
+  }, [activeIndex]);
 
   useEffect(() => {
     const mediaQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
@@ -177,26 +184,31 @@ export default function HeroSlider() {
 
         <div className="lg:col-span-6">
           <div className="relative aspect-[4/3] w-full overflow-hidden border border-khushi-beige bg-khushi-white">
-            {HERO_SLIDES.map((slide, index) => (
-              <div
-                key={slide.id}
-                aria-hidden={index !== activeIndex}
-                className={`absolute inset-0 transition-opacity duration-700 motion-reduce:transition-none motion-reduce:duration-0 ${
-                  index === activeIndex
-                    ? "opacity-100"
-                    : "pointer-events-none opacity-0"
-                }`}
-              >
-                <Image
-                  src={slide.imageSrc}
-                  alt={slide.imageAlt}
-                  fill
-                  priority={index === 0}
-                  sizes="(max-width: 1024px) 100vw, 50vw"
-                  className="object-cover"
-                />
-              </div>
-            ))}
+            {HERO_SLIDES.map((slide, index) => {
+              if (!loadedSlides.includes(index)) {
+                return null;
+              }
+              return (
+                <div
+                  key={slide.id}
+                  aria-hidden={index !== activeIndex}
+                  className={`absolute inset-0 transition-opacity duration-700 motion-reduce:transition-none motion-reduce:duration-0 ${
+                    index === activeIndex
+                      ? "opacity-100"
+                      : "pointer-events-none opacity-0"
+                  }`}
+                >
+                  <Image
+                    src={slide.imageSrc}
+                    alt={slide.imageAlt}
+                    fill
+                    priority={index === 0}
+                    sizes="(max-width: 1024px) 100vw, 50vw"
+                    className="object-cover"
+                  />
+                </div>
+              );
+            })}
           </div>
         </div>
       </div>
