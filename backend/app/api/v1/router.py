@@ -10,6 +10,7 @@ from app.api.v1.documents import router as documents_router
 from app.api.v1.enquiries import router as enquiries_router
 from app.api.v1.health import router as health_router
 from app.api.v1.orders import router as orders_router
+from app.api.v1.payments import router as payments_router
 from app.api.v1.suppliers import router as suppliers_router
 
 api_v1_router = APIRouter()
@@ -21,4 +22,5 @@ api_v1_router.include_router(suppliers_router)
 api_v1_router.include_router(diamonds_router)
 api_v1_router.include_router(enquiries_router)
 api_v1_router.include_router(orders_router)
+api_v1_router.include_router(payments_router)
 api_v1_router.include_router(admin_router)

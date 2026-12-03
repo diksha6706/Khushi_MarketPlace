@@ -69,14 +69,55 @@ def _parse_optional_uuid(raw_value) -> uuid.UUID | None:
         return None
 
 
+_MAX_NUMERIC_14_2 = Decimal("999999999999.99")
+
+
 def _parse_optional_decimal(raw_value) -> Decimal | None:
+    """Parse optional webhook monetary amount strictly matching Numeric(14, 2) > 0."""
     if raw_value is None or raw_value == "":
         return None
+    if isinstance(raw_value, bool):
+        raise PaymentProviderError(
+            code="invalid_webhook_payload",
+            message="Webhook amount must be a numeric decimal value.",
+            retryable=False,
+        )
     try:
-        val = Decimal(str(raw_value))
-        return val
-    except (InvalidOperation, ValueError, TypeError):
-        return None
+        val = Decimal(str(raw_value).strip())
+    except (InvalidOperation, ValueError, TypeError) as exc:
+        raise PaymentProviderError(
+            code="invalid_webhook_payload",
+            message="Webhook amount must be a valid decimal number.",
+            retryable=False,
+        ) from exc
+
+    if not val.is_finite():
+        raise PaymentProviderError(
+            code="invalid_webhook_payload",
+            message="Webhook amount must be a finite decimal value.",
+            retryable=False,
+        )
+    if val <= Decimal("0.00"):
+        raise PaymentProviderError(
+            code="invalid_webhook_payload",
+            message="Webhook amount must be greater than zero.",
+            retryable=False,
+        )
+    if val > _MAX_NUMERIC_14_2:
+        raise PaymentProviderError(
+            code="invalid_webhook_payload",
+            message="Webhook amount exceeds maximum supported precision (Numeric(14,2)).",
+            retryable=False,
+        )
+    normalized = val.normalize()
+    exponent = normalized.as_tuple().exponent
+    if isinstance(exponent, int) and exponent < -2:
+        raise PaymentProviderError(
+            code="invalid_webhook_payload",
+            message="Webhook amount supports at most 2 decimal places.",
+            retryable=False,
+        )
+    return val.quantize(Decimal("0.01"))
 
 
 class DisabledPaymentProvider:

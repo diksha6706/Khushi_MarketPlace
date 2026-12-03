@@ -3,15 +3,19 @@
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, require_roles
 from app.core.config import Settings, get_settings
 from app.core.database import get_db
+from app.core.payments import PaymentProvider, get_payment_provider
 from app.core.storage import S3StorageService, get_storage_service
 from app.models.business import BusinessAccount, OnboardingStatus
 from app.models.diamond import DiamondListingStatus, DiamondOrigin
 from app.models.enquiry import EnquiryStatus
+from app.models.order import Order
+from app.models.payment import PaymentRefundStatus
 from app.models.supplier import SupplierProfile, SupplierVerificationStatus
 from app.models.user import PlatformRole, User
 from app.schemas.auth import AdminUserListResponse, UserPublic, UserStatusUpdateRequest
@@ -27,6 +31,12 @@ from app.schemas.diamond import (
     SignedAssetUrlResponse,
 )
 from app.schemas.enquiry import AdminEnquiryDetailOut, EnquiryListResponse
+from app.schemas.payment import (
+    AdminOrderPaymentDetailOut,
+    AdminPaymentRefundListResponse,
+    AdminPaymentRefundOut,
+    AdminRefundDispatchRequest,
+)
 from app.schemas.supplier import (
     AdminSupplierListResponse,
     AdminSupplierReviewRequest,
@@ -37,6 +47,7 @@ from app.services import (
     business_service,
     diamond_service,
     enquiry_service,
+    payment_service,
     supplier_service,
 )
 
@@ -337,3 +348,70 @@ def get_admin_enquiry_detail(
     db: Session = Depends(get_db),
 ) -> AdminEnquiryDetailOut:
     return enquiry_service.get_enquiry_admin_detail(db, enquiry_id=enquiry_id)
+
+
+# --- Payment & Refund Exception Oversight (Admin only) ---
+
+
+@router.get(
+    "/payments/refunds",
+    response_model=AdminPaymentRefundListResponse,
+    summary="List durable payment refunds including manual-intervention and failed queues (Admin only)",
+)
+def list_admin_payment_refunds(
+    status_filter: PaymentRefundStatus | None = Query(default=None, alias="status"),
+    order_id: uuid.UUID | None = Query(default=None),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=50),
+    db: Session = Depends(get_db),
+) -> AdminPaymentRefundListResponse:
+    return payment_service.list_admin_payment_refunds(
+        db,
+        status_filter=status_filter,
+        order_id=order_id,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.get(
+    "/orders/{order_id}/payments",
+    response_model=AdminOrderPaymentDetailOut,
+    summary="Inspect order payment attempts, refunds, and allowlisted webhook events (Admin only)",
+)
+def get_admin_order_payments(
+    order_id: uuid.UUID,
+    db: Session = Depends(get_db),
+) -> AdminOrderPaymentDetailOut:
+    return payment_service.get_admin_order_payments(db, order_id=order_id)
+
+
+@router.post(
+    "/payments/refunds/{refund_id}/dispatch",
+    response_model=AdminPaymentRefundOut,
+    summary="Retry a pending/failed refund or explicitly confirm a capture-anomaly refund (Admin only)",
+)
+def dispatch_admin_payment_refund(
+    refund_id: uuid.UUID,
+    payload: AdminRefundDispatchRequest,
+    request: Request,
+    admin_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    provider: PaymentProvider = Depends(get_payment_provider),
+    settings: Settings = Depends(get_settings),
+) -> AdminPaymentRefundOut:
+    refund = payment_service.dispatch_pending_refund(
+        db,
+        refund_id=refund_id,
+        provider=provider,
+        settings=settings,
+        actor_user_id=admin_user.id,
+        confirm_anomaly_refund=payload.confirm_anomaly_refund,
+        ip_address=request.client.host if request.client else None,
+    )
+    order_number = db.scalar(
+        select(Order.order_number).where(Order.id == refund.order_id)
+    )
+    return payment_service.to_admin_payment_refund_out(
+        refund, order_number=order_number
+    )

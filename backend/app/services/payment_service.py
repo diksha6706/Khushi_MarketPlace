@@ -5,6 +5,7 @@ from decimal import Decimal
 import hashlib
 import json
 import logging
+import math
 import uuid
 
 from fastapi import HTTPException, status
@@ -44,6 +45,16 @@ from app.models.payment import (
     PaymentWebhookProcessingStatus,
 )
 from app.models.user import PlatformRole, User
+from app.schemas.payment import (
+    AdminOrderPaymentDetailOut,
+    AdminPaymentAttemptOut,
+    AdminPaymentRefundListResponse,
+    AdminPaymentRefundOut,
+    AdminPaymentWebhookEventOut,
+    BuyerOrderPaymentStatusOut,
+    BuyerPaymentAttemptOut,
+    BuyerPaymentRefundOut,
+)
 from app.services.audit_service import record_audit_event
 from app.services.enquiry_service import _ensure_utc, _require_customer_role
 from app.services.order_service import (
@@ -129,6 +140,39 @@ def _ensure_payments_enabled(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Online payments are currently disabled in this environment.",
         )
+
+
+_MAX_NUMERIC_14_2 = Decimal("999999999999.99")
+
+
+def _validate_monetary_decimal_or_422(
+    value: Decimal | None, *, field_name: str = "amount"
+) -> Decimal | None:
+    """Defensively validate provider/webhook monetary amounts before any ORM persistence."""
+    if value is None:
+        return None
+    if not isinstance(value, Decimal) or not value.is_finite():
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Invalid {field_name}: must be a finite decimal number.",
+        )
+    if value <= Decimal("0.00"):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Invalid {field_name}: must be greater than zero.",
+        )
+    if value > _MAX_NUMERIC_14_2:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Invalid {field_name}: exceeds supported monetary bounds.",
+        )
+    exponent = value.normalize().as_tuple().exponent
+    if isinstance(exponent, int) and exponent < -2:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Invalid {field_name}: supports at most 2 decimal places.",
+        )
+    return value.quantize(Decimal("0.01"))
 
 
 def _acquire_canonical_order_locks(
@@ -271,13 +315,48 @@ def initiate_order_payment(
     )
     if existing_for_key is not None:
         if existing_for_key.request_fingerprint != fingerprint:
+            db.rollback()
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Idempotency-Key was already used for a different payment initiation request.",
             )
         if existing_for_key.status != PaymentAttemptStatus.INITIATED:
+            # Release row locks immediately before returning replay (L1).
+            db.commit()
             return existing_for_key, False
-        # Incomplete Phase C recovery for existing INITIATED attempt: capture scalar params & release locks.
+
+        # M1: Revalidate order eligibility and reservation TTL before retrying Phase B on INITIATED replay.
+        now_replay = datetime.now(UTC)
+        if (
+            order_pre.order_status == OrderStatus.PENDING_PAYMENT
+            and _ensure_utc(order_pre.reservation_expires_at) <= now_replay
+        ):
+            db.rollback()
+            expire_stale_order_reservations(db, order_ids=[order_pre.id])
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Order reservation window has elapsed; please create a new order.",
+            )
+        if order_pre.order_status != OrderStatus.PENDING_PAYMENT:
+            order_status_val = order_pre.order_status.value
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Order cannot initiate payment while status is '{order_status_val}'.",
+            )
+        if order_pre.payment_status not in {
+            OrderPaymentStatus.UNPAID,
+            OrderPaymentStatus.PAYMENT_PENDING,
+            OrderPaymentStatus.FAILED,
+        }:
+            pay_status_val = order_pre.payment_status.value
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Order payment state '{pay_status_val}' cannot initiate a new payment.",
+            )
+
+        # Incomplete Phase C recovery for eligible INITIATED attempt: capture scalar params & release locks.
         attempt_id = existing_for_key.id
         order_number = order_pre.order_number
         amount = existing_for_key.amount
@@ -402,11 +481,55 @@ def initiate_order_payment(
         ) from exc
     except PaymentProviderError as exc:
         now_fail = datetime.now(UTC)
-        failed_attempt = db.scalar(
-            select(PaymentAttempt)
-            .where(PaymentAttempt.id == attempt_id)
+        if exc.retryable:
+            # M2: Transient timeout/unavailability must never mark attempt FAILED or claim no upstream intent.
+            # Keep status=INITIATED under uq_payment_attempt_single_in_flight so same-key retry or reconcile recovers safely.
+            locked_order_err = db.scalar(
+                select(Order)
+                .where(Order.id == order_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            if locked_order_err is not None:
+                record_audit_event(
+                    db,
+                    actor_user_id=buyer_user.id,
+                    action="payment_attempt_provider_retryable_error",
+                    entity_type="order",
+                    entity_id=order_id,
+                    details={
+                        "payment_attempt_id": str(attempt_id),
+                        "error_code": exc.code,
+                        "retryable": True,
+                    },
+                    ip_address=ip_address,
+                )
+                db.commit()
+            else:
+                db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Payment provider could not confirm initialization; retry with the same Idempotency-Key or reconcile payment status.",
+            ) from exc
+
+        # Confirmed non-retryable rejection: acquire canonical Order -> PaymentAttempt locks before failing.
+        locked_order_fail = db.scalar(
+            select(Order)
+            .where(Order.id == order_id)
             .with_for_update()
             .execution_options(populate_existing=True)
+        )
+        locked_attempts_fail = list(
+            db.scalars(
+                select(PaymentAttempt)
+                .where(PaymentAttempt.order_id == order_id)
+                .order_by(PaymentAttempt.id.asc())
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            ).all()
+        )
+        failed_attempt = next(
+            (a for a in locked_attempts_fail if a.id == attempt_id), None
         )
         if (
             failed_attempt is not None
@@ -416,6 +539,24 @@ def initiate_order_payment(
             failed_attempt.failure_code = exc.code
             failed_attempt.failure_reason = exc.message
             failed_attempt.failed_at = now_fail
+            has_protected = any(
+                a.id != failed_attempt.id
+                and a.status
+                in {
+                    PaymentAttemptStatus.CAPTURED,
+                    PaymentAttemptStatus.CAPTURE_ANOMALY,
+                    PaymentAttemptStatus.AUTHORIZED,
+                }
+                for a in locked_attempts_fail
+            )
+            if (
+                locked_order_fail is not None
+                and not has_protected
+                and locked_order_fail.order_status == OrderStatus.PENDING_PAYMENT
+                and locked_order_fail.payment_status
+                in {OrderPaymentStatus.UNPAID, OrderPaymentStatus.PAYMENT_PENDING}
+            ):
+                locked_order_fail.payment_status = OrderPaymentStatus.FAILED
             record_audit_event(
                 db,
                 actor_user_id=buyer_user.id,
@@ -425,13 +566,16 @@ def initiate_order_payment(
                 details={
                     "payment_attempt_id": str(attempt_id),
                     "error_code": exc.code,
+                    "retryable": False,
                 },
                 ip_address=ip_address,
             )
             db.commit()
+        else:
+            db.rollback()
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Payment provider could not initialize payment intent.",
+            detail="Payment provider rejected payment intent initialization.",
         ) from exc
 
     # Phase C (Short DB Tx #2): Persist provider intent cleanly on PaymentAttempt.
@@ -476,6 +620,9 @@ def _apply_verified_capture_under_canonical_locks(
     ip_address: str | None,
 ) -> uuid.UUID | None:
     """Apply verified capture under canonical locks; returns pending refund ID if late refund intent was created."""
+    captured_amount = _validate_monetary_decimal_or_422(
+        captured_amount, field_name="captured_amount"
+    )
     if target_attempt.status in {
         PaymentAttemptStatus.CAPTURED,
         PaymentAttemptStatus.CAPTURE_ANOMALY,
@@ -957,6 +1104,8 @@ def dispatch_pending_refund(
         )
 
     if locked_refund.status == PaymentRefundStatus.SUCCEEDED:
+        # Release row locks immediately on idempotent no-op return (L1).
+        db.commit()
         return locked_refund
 
     if (
@@ -989,6 +1138,7 @@ def dispatch_pending_refund(
             detail="Cannot dispatch provider refund without provider_payment_id.",
         )
 
+    prior_status = locked_refund.status
     prior_attempt_count = locked_refund.attempt_count
     locked_refund.status = PaymentRefundStatus.PROCESSING
     locked_refund.attempt_count = prior_attempt_count + 1
@@ -1015,6 +1165,12 @@ def dispatch_pending_refund(
         entity_id=locked_order.id,
         details={
             "refund_id": str(locked_refund.id),
+            "prior_status": prior_status.value,
+            "confirm_anomaly_refund": confirm_anomaly_refund,
+            "anomaly_confirmed": (
+                prior_status == PaymentRefundStatus.REQUIRES_MANUAL_INTERVENTION
+                and confirm_anomaly_refund
+            ),
             "attempt_count": claimed_generation,
             "amount": str(locked_refund.amount),
             "currency": locked_refund.currency,
@@ -1069,8 +1225,10 @@ def dispatch_pending_refund(
 
     # Guard against stale lease overwrite if another worker already succeeded or superseded generation
     if locked_refund_2.status == PaymentRefundStatus.SUCCEEDED:
+        db.commit()
         return locked_refund_2
     if locked_refund_2.attempt_count != claimed_generation:
+        db.commit()
         return locked_refund_2
 
     if provider_result is not None and provider_result.status == "succeeded":
@@ -1158,6 +1316,9 @@ def process_payment_webhook(
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=exc.message
         ) from exc
+
+    # M3: Defensively validate finite/precision decimal bounds BEFORE any DB write.
+    _validate_monetary_decimal_or_422(verified.captured_amount, field_name="amount")
 
     payload_sha256 = hashlib.sha256(raw_body).hexdigest()
     allowlisted_payload = _allowlisted_webhook_payload(verified)
@@ -1601,3 +1762,291 @@ def reconcile_order_payment(
             )
 
     return locked_order, locked_attempt
+
+
+def to_buyer_payment_attempt_out(attempt: PaymentAttempt) -> BuyerPaymentAttemptOut:
+    """Serialize sanitized buyer-facing payment attempt without internal keys/fingerprints."""
+    expose_client_action = attempt.status in {
+        PaymentAttemptStatus.INITIATED,
+        PaymentAttemptStatus.PENDING_CUSTOMER_ACTION,
+    }
+    return BuyerPaymentAttemptOut(
+        id=attempt.id,
+        order_id=attempt.order_id,
+        provider=attempt.provider,
+        currency=attempt.currency,
+        amount=attempt.amount,
+        captured_amount=attempt.captured_amount,
+        captured_currency=attempt.captured_currency,
+        status=attempt.status,
+        provider_order_id=attempt.provider_order_id,
+        client_action_payload=(
+            attempt.client_action_payload if expose_client_action else None
+        ),
+        failure_code=attempt.failure_code,
+        failure_reason=attempt.failure_reason,
+        initiated_at=attempt.initiated_at,
+        expires_at=attempt.expires_at,
+        authorized_at=attempt.authorized_at,
+        captured_at=attempt.captured_at,
+        failed_at=attempt.failed_at,
+        created_at=attempt.created_at,
+        updated_at=attempt.updated_at,
+    )
+
+
+def to_buyer_payment_refund_out(refund: PaymentRefund) -> BuyerPaymentRefundOut:
+    """Serialize sanitized buyer-facing refund status without internal dispatch metadata."""
+    return BuyerPaymentRefundOut(
+        id=refund.id,
+        order_id=refund.order_id,
+        payment_attempt_id=refund.payment_attempt_id,
+        currency=refund.currency,
+        amount=refund.amount,
+        reason=refund.reason,
+        status=refund.status,
+        failure_reason=refund.failure_reason,
+        processed_at=refund.processed_at,
+        created_at=refund.created_at,
+        updated_at=refund.updated_at,
+    )
+
+
+def to_admin_payment_refund_out(
+    refund: PaymentRefund, *, order_number: str | None = None
+) -> AdminPaymentRefundOut:
+    """Serialize admin payment refund view omitting idempotency keys."""
+    return AdminPaymentRefundOut(
+        id=refund.id,
+        order_id=refund.order_id,
+        order_number=order_number,
+        payment_attempt_id=refund.payment_attempt_id,
+        provider=refund.provider,
+        currency=refund.currency,
+        amount=refund.amount,
+        reason=refund.reason,
+        status=refund.status,
+        provider_refund_id=refund.provider_refund_id,
+        attempt_count=refund.attempt_count,
+        last_dispatched_at=refund.last_dispatched_at,
+        failure_reason=refund.failure_reason,
+        initiated_by_user_id=refund.initiated_by_user_id,
+        processed_at=refund.processed_at,
+        created_at=refund.created_at,
+        updated_at=refund.updated_at,
+    )
+
+
+def get_buyer_order_payment_status(
+    db: Session,
+    *,
+    order_id: uuid.UUID,
+    buyer_user: User,
+) -> BuyerOrderPaymentStatusOut:
+    """Return buyer-scoped order payment status, attempts, and refunds with safe expiry check."""
+    _require_customer_role(buyer_user)
+    order = db.get(Order, order_id)
+    if order is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Order not found."
+        )
+    _verify_order_buyer_access(db, order=order, user=buyer_user)
+
+    attempts = list(
+        db.scalars(
+            select(PaymentAttempt)
+            .where(PaymentAttempt.order_id == order.id)
+            .order_by(PaymentAttempt.created_at.desc(), PaymentAttempt.id.asc())
+        ).all()
+    )
+    refunds = list(
+        db.scalars(
+            select(PaymentRefund)
+            .where(PaymentRefund.order_id == order.id)
+            .order_by(PaymentRefund.created_at.desc(), PaymentRefund.id.asc())
+        ).all()
+    )
+
+    # Guard lazy expiry strictly: NEVER attempt expiry if order is non-pending or any attempt is protected.
+    protected_statuses = {
+        PaymentAttemptStatus.AUTHORIZED,
+        PaymentAttemptStatus.CAPTURED,
+        PaymentAttemptStatus.CAPTURE_ANOMALY,
+    }
+    can_safely_reconcile_expiry = (
+        order.order_status == OrderStatus.PENDING_PAYMENT
+        and order.payment_status
+        in {
+            OrderPaymentStatus.UNPAID,
+            OrderPaymentStatus.PAYMENT_PENDING,
+            OrderPaymentStatus.FAILED,
+        }
+        and _ensure_utc(order.reservation_expires_at) <= datetime.now(UTC)
+        and not any(a.status in protected_statuses for a in attempts)
+    )
+    if can_safely_reconcile_expiry:
+        if expire_stale_order_reservations(db, order_ids=[order.id]) > 0:
+            db.expire_all()
+            order = db.get(Order, order_id)
+            assert order is not None
+            attempts = list(
+                db.scalars(
+                    select(PaymentAttempt)
+                    .where(PaymentAttempt.order_id == order.id)
+                    .order_by(PaymentAttempt.created_at.desc(), PaymentAttempt.id.asc())
+                ).all()
+            )
+            refunds = list(
+                db.scalars(
+                    select(PaymentRefund)
+                    .where(PaymentRefund.order_id == order.id)
+                    .order_by(PaymentRefund.created_at.desc(), PaymentRefund.id.asc())
+                ).all()
+            )
+
+    return BuyerOrderPaymentStatusOut(
+        order_id=order.id,
+        order_number=order.order_number,
+        order_status=order.order_status,
+        payment_status=order.payment_status,
+        currency=order.currency,
+        total_amount=order.total_amount,
+        reservation_expires_at=order.reservation_expires_at,
+        attempts=[to_buyer_payment_attempt_out(a) for a in attempts],
+        refunds=[to_buyer_payment_refund_out(r) for r in refunds],
+    )
+
+
+def get_admin_order_payments(
+    db: Session,
+    *,
+    order_id: uuid.UUID,
+) -> AdminOrderPaymentDetailOut:
+    """Return full admin payment diagnostics for an order without raw payloads or secrets."""
+    order = db.get(Order, order_id)
+    if order is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Order not found."
+        )
+
+    attempts = list(
+        db.scalars(
+            select(PaymentAttempt)
+            .where(PaymentAttempt.order_id == order.id)
+            .order_by(PaymentAttempt.created_at.desc(), PaymentAttempt.id.asc())
+        ).all()
+    )
+    refunds = list(
+        db.scalars(
+            select(PaymentRefund)
+            .where(PaymentRefund.order_id == order.id)
+            .order_by(PaymentRefund.created_at.desc(), PaymentRefund.id.asc())
+        ).all()
+    )
+    webhook_events = list(
+        db.scalars(
+            select(PaymentWebhookEvent)
+            .where(PaymentWebhookEvent.order_id == order.id)
+            .order_by(PaymentWebhookEvent.received_at.desc(), PaymentWebhookEvent.id.asc())
+        ).all()
+    )
+
+    return AdminOrderPaymentDetailOut(
+        order_id=order.id,
+        order_number=order.order_number,
+        order_status=order.order_status,
+        payment_status=order.payment_status,
+        currency=order.currency,
+        total_amount=order.total_amount,
+        reservation_expires_at=order.reservation_expires_at,
+        attempts=[
+            AdminPaymentAttemptOut(
+                id=a.id,
+                order_id=a.order_id,
+                buyer_user_id=a.buyer_user_id,
+                provider=a.provider,
+                currency=a.currency,
+                amount=a.amount,
+                captured_amount=a.captured_amount,
+                captured_currency=a.captured_currency,
+                status=a.status,
+                provider_order_id=a.provider_order_id,
+                provider_payment_id=a.provider_payment_id,
+                failure_code=a.failure_code,
+                failure_reason=a.failure_reason,
+                anomaly_reason=a.anomaly_reason,
+                initiated_at=a.initiated_at,
+                expires_at=a.expires_at,
+                authorized_at=a.authorized_at,
+                captured_at=a.captured_at,
+                failed_at=a.failed_at,
+                created_at=a.created_at,
+                updated_at=a.updated_at,
+            )
+            for a in attempts
+        ],
+        refunds=[
+            to_admin_payment_refund_out(r, order_number=order.order_number)
+            for r in refunds
+        ],
+        webhook_events=[
+            AdminPaymentWebhookEventOut(
+                id=ev.id,
+                provider=ev.provider,
+                provider_event_id=ev.provider_event_id,
+                event_type=ev.event_type,
+                payment_attempt_id=ev.payment_attempt_id,
+                order_id=ev.order_id,
+                signature_verified=ev.signature_verified,
+                payload_sha256=ev.payload_sha256,
+                sanitized_payload=ev.sanitized_payload,
+                processing_status=ev.processing_status,
+                processing_error=ev.processing_error,
+                received_at=ev.received_at,
+                processed_at=ev.processed_at,
+                created_at=ev.created_at,
+            )
+            for ev in webhook_events
+        ],
+    )
+
+
+def list_admin_payment_refunds(
+    db: Session,
+    *,
+    status_filter: PaymentRefundStatus | None = None,
+    order_id: uuid.UUID | None = None,
+    page: int = 1,
+    page_size: int = 20,
+) -> AdminPaymentRefundListResponse:
+    """List paginated durable payment refunds for admin exception oversight."""
+    filters = []
+    if status_filter is not None:
+        filters.append(PaymentRefund.status == status_filter)
+    if order_id is not None:
+        filters.append(PaymentRefund.order_id == order_id)
+
+    total = int(
+        db.scalar(select(func.count(PaymentRefund.id)).where(*filters)) or 0
+    )
+    total_pages = max(1, math.ceil(total / page_size))
+
+    rows = db.execute(
+        select(PaymentRefund, Order.order_number)
+        .join(Order, Order.id == PaymentRefund.order_id)
+        .where(*filters)
+        .order_by(PaymentRefund.created_at.desc(), PaymentRefund.id.asc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    ).all()
+
+    return AdminPaymentRefundListResponse(
+        items=[
+            to_admin_payment_refund_out(refund, order_number=order_number)
+            for refund, order_number in rows
+        ],
+        total=total,
+        page=page,
+        page_size=page_size,
+        total_pages=total_pages,
+    )
