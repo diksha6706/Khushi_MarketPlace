@@ -20,7 +20,13 @@ const AuthContext = createContext(null);
 
 // Performance hint only (strictly "1" or absent; never stores tokens, IDs, emails, or PII).
 const SESSION_HINT_KEY = "khushi_has_session";
-const PROTECTED_PATH_PREFIXES = ["/account", "/supplier", "/admin"];
+const PROTECTED_PATH_PREFIXES = [
+  "/account",
+  "/checkout",
+  "/orders",
+  "/supplier",
+  "/admin",
+];
 
 function readSessionHint() {
   if (typeof window === "undefined") return false;

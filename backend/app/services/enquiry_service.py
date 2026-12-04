@@ -40,6 +40,8 @@ from app.schemas.enquiry import (
     QuotationCreateRequest,
     QuotationOut,
 )
+from app.core.config import get_settings
+from app.services import notification_service
 from app.services.audit_service import list_entity_audit_logs, record_audit_event
 from app.services.supplier_service import require_approved_supplier_profile
 
@@ -558,6 +560,20 @@ def create_buyer_enquiry(
             status_code=status.HTTP_409_CONFLICT,
             detail="An active enquiry already exists for this diamond.",
         ) from exc
+
+    notification_service.notify_supplier_team(
+        db,
+        supplier_profile_id=diamond.supplier_profile_id,
+        event_type="enquiry_received",
+        title=f"New Enquiry {enquiry.enquiry_code}",
+        message=f"A buyer requested a quote on SKU {diamond.sku} (qty {enquiry.requested_quantity}).",
+        idempotency_key_prefix=f"enq_recv:{enquiry.id}",
+        settings=get_settings(),
+        entity_type="diamond_enquiry",
+        entity_id=enquiry.id,
+        action_url="/supplier/enquiries",
+    )
+    db.commit()
 
     return get_buyer_enquiry_detail(
         db, enquiry_id=enquiry.id, buyer_user=buyer_user
@@ -1120,6 +1136,19 @@ def create_or_revise_quotation(
             "superseded_quotation_id": superseded_id,
         },
         ip_address=ip_address,
+    )
+    db.commit()
+    notification_service.emit_notification_and_email(
+        db,
+        user_id=locked_enquiry.buyer_user_id,
+        event_type="quotation_updated",
+        title=f"Quotation Issued on {locked_enquiry.enquiry_code}",
+        message=f"Supplier issued quotation v{new_quote.version} totaling {new_quote.quoted_total_price} {new_quote.currency}.",
+        idempotency_key=f"quote_new:{new_quote.id}",
+        settings=get_settings(),
+        entity_type="diamond_enquiry",
+        entity_id=locked_enquiry.id,
+        action_url=f"/account/enquiries?enquiryId={locked_enquiry.id}",
     )
     db.commit()
 

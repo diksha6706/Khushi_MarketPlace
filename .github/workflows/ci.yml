@@ -1,0 +1,107 @@
+name: KHUSHI CI Verification
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  backend-tests:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: khushi_test
+          POSTGRES_PASSWORD: khushi_test_password
+          POSTGRES_DB: khushi_marketplace_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      APP_ENV: test
+      TEST_DATABASE_URL: postgresql+psycopg://khushi_test:khushi_test_password@127.0.0.1:5432/khushi_marketplace_test
+      JWT_SECRET_KEY: ci_only_test_secret_key_that_is_over_64_characters_long_1234567890abcdef
+      RATE_LIMIT_ENABLED: "true"
+      TEST_AUTH_RATE_LIMIT_PER_MINUTE: "300"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install backend dependencies
+        run: |
+          cd backend
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          if [ -f requirements-dev.txt ]; then pip install -r requirements-dev.txt; fi
+      - name: Run database migrations and pytest suite
+        run: |
+          cd backend
+          alembic upgrade head
+          pytest -q
+
+  frontend-build-and-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install frontend dependencies, lint, and build
+        run: |
+          cd frontend
+          npm ci
+          npm run lint
+          npm run build
+
+  playwright-e2e:
+    runs-on: ubuntu-latest
+    needs: [backend-tests, frontend-build-and-lint]
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: diksha6706
+          POSTGRES_PASSWORD: khushi_test_password
+          POSTGRES_DB: khushi_marketplace_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      APP_ENV: test
+      TEST_DATABASE_URL: postgresql+psycopg://diksha6706:khushi_test_password@127.0.0.1:5432/khushi_marketplace_test
+      JWT_SECRET_KEY: ci_only_e2e_secret_key_that_is_over_64_characters_long_1234567890abcdef
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Setup isolated backend venv & Playwright browsers
+        run: |
+          python -m venv backend/.venv
+          backend/.venv/bin/pip install --upgrade pip
+          backend/.venv/bin/pip install -r backend/requirements.txt
+          cd frontend
+          npm ci
+          npx playwright install --with-deps chromium
+      - name: Run full Playwright E2E suite
+        run: |
+          cd frontend
+          npm run test:e2e

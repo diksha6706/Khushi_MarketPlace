@@ -33,11 +33,17 @@ def password_needs_rehash(password_hash: str) -> bool:
     return _password_hasher.check_needs_rehash(password_hash)
 
 
+def password_version_digest(password_hash: str) -> str:
+    """Derive a non-reversible short token-binding digest from a user's password hash."""
+    return hashlib.sha256(password_hash.encode("utf-8")).hexdigest()[:16]
+
+
 def create_access_token(
     *,
     user_id: uuid.UUID,
     role: str,
     settings: Settings,
+    pw_ver: str | None = None,
 ) -> tuple[str, int]:
     """Create a short-lived signed JWT access token and return (token, expires_in_sec)."""
     now = datetime.now(UTC)
@@ -52,6 +58,8 @@ def create_access_token(
         "iat": int(now.timestamp()),
         "exp": int(expires_at.timestamp()),
     }
+    if pw_ver:
+        payload["pwv"] = pw_ver
     token = jwt.encode(payload, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
     return token, int(expires_delta.total_seconds())
 

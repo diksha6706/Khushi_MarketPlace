@@ -9,7 +9,7 @@ A production-oriented B2C & B2B diamond marketplace built with Next.js (JavaScri
 3. **Separated Payment Reconciliation & Supplier Settlement:** Parent-order payment reconciliation (including partial payments, refunds, and failed payment attempts) is strictly decoupled from `supplier_orders` settlement and `commission_ledger`.
 4. **Currency & Monetary Precision:** All monetary values use `NUMERIC` / `Decimal` (never floating-point). `INR` is the default currency, with one currency enforced per checkout in the initial MVP.
 5. **Concurrency Safety:** Inventory reservations, order state transitions, and payment webhook/reconciliation updates run inside PostgreSQL transactions using canonical row-level lock ordering (`Diamond -> Order -> SupplierOrder -> InventoryReservation -> PaymentAttempt -> PaymentRefund`), with zero external provider calls inside DB locks.
-6. **Payment Abstraction (Stage 5.2.2):** Gateway orchestration sits behind `PaymentProvider`. Production defaults fail-closed to `PAYMENT_PROVIDER=disabled` (`DisabledPaymentProvider`), forbids `sandbox` at startup, and requires explicit HMAC webhook configuration (`PAYMENT_WEBHOOK_SECRET`, `PAYMENT_WEBHOOK_TOLERANCE_SECONDS`). Non-production dev/test uses `SandboxPaymentProvider` with HMAC-signed webhooks, idempotent payment initiation/refund dispatch, void/cancellation handling, and anomaly/late-capture recovery. Live gateways (Razorpay/Stripe) and Stage 5.2.3 commission/settlement ledgers remain deferred.
+6. **Payment Abstraction & Double-Entry Finance (Stages 5.2.2 & 5.2.3):** Gateway orchestration sits behind `PaymentProvider` (`DisabledPaymentProvider` by default in production, `SandboxPaymentProvider` in dev/test, plus structural `RazorpayPaymentProvider`). Stage 5.2.3 adds immutable PostgreSQL trigger-verified double-entry ledger accounts/entries, configurable commission rules & order item snapshots, supplier fulfilment progression, settlement batch approval/payout workflows, persistent notifications + email delivery audit, session revocation, password rotation, and Next.js Buyer/Supplier/Admin operational portals.
 7. **Extensible Business Memberships:** `business_accounts` + `business_memberships` allow multiple team members per B2B buyer or supplier organization.
 
 ## Order & Payment Configuration & Testing Notes
@@ -23,8 +23,10 @@ A production-oriented B2C & B2B diamond marketplace built with Next.js (JavaScri
 ### 1. Infrastructure (Docker Compose)
 ```bash
 cp .env.example .env
-# Edit .env with local credentials
-docker compose up -d
+# Edit .env with local credentials and JWT_SECRET_KEY (>= 32 chars)
+docker compose up -d                 # Postgres + MinIO only (for local host dev)
+# Optional full-stack container profile:
+docker compose --profile app up --build
 ```
 
 *(If running on macOS with Homebrew PostgreSQL instead of Docker, configure `DATABASE_URL` in `backend/.env` to point to your local PostgreSQL instance.)*

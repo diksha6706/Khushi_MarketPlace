@@ -81,3 +81,34 @@ class AdminUserListResponse(BaseModel):
     page: int
     page_size: int
     total_pages: int
+
+
+class ChangePasswordRequest(BaseModel):
+    """Authenticated password update request verifying current password."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    current_password: str = Field(min_length=1, max_length=128)
+    new_password: str = Field(min_length=8, max_length=128)
+
+    @field_validator("new_password")
+    @classmethod
+    def validate_new_pw(cls, value: str) -> str:
+        has_letter = any(ch.isalpha() for ch in value)
+        has_digit = any(ch.isdigit() for ch in value)
+        if not (has_letter and has_digit):
+            raise ValueError(
+                "Password must contain at least one letter and one number."
+            )
+        return value
+
+
+class UserSessionOut(BaseModel):
+    """Sanitized active refresh session record without token hashes."""
+
+    id: uuid.UUID
+    user_agent: str | None
+    ip_address: str | None
+    expires_at: datetime
+    created_at: datetime
+    is_current: bool = False

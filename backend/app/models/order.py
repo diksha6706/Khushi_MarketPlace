@@ -274,6 +274,24 @@ class SupplierOrder(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         DateTime(timezone=True), nullable=True
     )
     cancellation_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    tracking_number: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    carrier_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    fulfilment_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    confirmed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    packed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    shipped_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    delivered_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
     order: Mapped["Order"] = relationship(back_populates="supplier_orders")
     supplier_profile: Mapped["SupplierProfile"] = relationship()
@@ -308,6 +326,15 @@ class OrderItem(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         CheckConstraint("unit_price_per_carat > 0", name="ck_order_item_ppc_pos"),
         CheckConstraint("unit_total_price > 0", name="ck_order_item_unit_total_pos"),
         CheckConstraint("line_total > 0", name="ck_order_item_line_total_pos"),
+        CheckConstraint(
+            "commission_rate IS NULL OR (commission_rate >= 0 AND commission_rate < 1)",
+            name="ck_order_item_commission_rate_range",
+        ),
+        CheckConstraint(
+            "(commission_amount IS NULL AND supplier_net_amount IS NULL) "
+            "OR (commission_amount >= 0 AND supplier_net_amount >= 0 AND commission_amount + supplier_net_amount = line_total)",
+            name="ck_order_item_commission_balance",
+        ),
     )
 
     order_id: Mapped[uuid.UUID] = mapped_column(
@@ -366,6 +393,15 @@ class OrderItem(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     unit_total_price: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
     quantity: Mapped[int] = mapped_column(Integer, nullable=False)
     line_total: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
+    commission_rate: Mapped[Decimal | None] = mapped_column(
+        Numeric(6, 4), nullable=True
+    )
+    commission_amount: Mapped[Decimal | None] = mapped_column(
+        Numeric(14, 2), nullable=True
+    )
+    supplier_net_amount: Mapped[Decimal | None] = mapped_column(
+        Numeric(14, 2), nullable=True
+    )
 
     order: Mapped["Order"] = relationship(back_populates="items")
     supplier_order: Mapped["SupplierOrder"] = relationship(back_populates="items")

@@ -709,6 +709,20 @@ export default function PublicDiamondDetailPage() {
                       </p>
                       {!enquiryOpen ? (
                         <div className="mt-4 flex flex-wrap gap-3">
+                          {diamond.is_available ? (
+                            <Link
+                              href={`/checkout?source=catalogue&diamondId=${encodeURIComponent(
+                                diamond.id
+                              )}`}
+                              className="border border-khushi-gold bg-khushi-gold px-5 py-2.5 text-[11px] font-medium uppercase tracking-[0.16em] text-khushi-white transition hover:bg-khushi-gold/90"
+                            >
+                              Order Now
+                            </Link>
+                          ) : (
+                            <span className="border border-khushi-beige bg-khushi-ivory px-5 py-2.5 text-[11px] uppercase tracking-[0.16em] text-khushi-charcoal/50">
+                              Currently Reserved / Sold
+                            </span>
+                          )}
                           <button
                             type="button"
                             onClick={() => {

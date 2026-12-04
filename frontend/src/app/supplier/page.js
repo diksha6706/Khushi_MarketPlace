@@ -444,6 +444,18 @@ function SupplierVerificationWorkspace() {
           >
             Enquiries &amp; Quotes
           </Link>
+          <Link
+            href={`/supplier/orders?businessId=${selectedBiz?.id}`}
+            className="border border-khushi-gold px-4 py-2.5 text-xs uppercase tracking-[0.16em] text-khushi-charcoal transition hover:bg-khushi-ivory"
+          >
+            Orders &amp; Fulfilment
+          </Link>
+          <Link
+            href={`/supplier/settlements?businessId=${selectedBiz?.id}`}
+            className="border border-khushi-gold px-4 py-2.5 text-xs uppercase tracking-[0.16em] text-khushi-charcoal transition hover:bg-khushi-ivory"
+          >
+            Earnings &amp; Settlements
+          </Link>
           {canSubmit && (
             <button
               type="button"

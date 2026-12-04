@@ -9,8 +9,9 @@ from fastapi import HTTPException, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.core.config import Settings
+from app.core.config import Settings, get_settings
 from app.core.storage import S3StorageService, validate_document_bytes
+from app.services import notification_service
 from app.models.business import (
     BusinessAccount,
     BusinessMembership,
@@ -747,4 +748,17 @@ def review_supplier_verification(
     )
     db.commit()
     db.refresh(profile)
+    notification_service.notify_supplier_team(
+        db,
+        supplier_profile_id=profile.id,
+        event_type="supplier_verification_updated",
+        title=f"Supplier Verification: {target.value.replace('_', ' ').title()}",
+        message=f"Your supplier verification status is now {target.value}.",
+        idempotency_key_prefix=f"sup_verif:{profile.id}:{target.value}:{int(now.timestamp())}",
+        settings=get_settings(),
+        entity_type="supplier_profile",
+        entity_id=profile.id,
+        action_url="/supplier",
+    )
+    db.commit()
     return get_supplier_detail(db, profile=profile)

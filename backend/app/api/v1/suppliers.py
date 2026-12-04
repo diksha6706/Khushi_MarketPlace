@@ -2,7 +2,7 @@
 
 import uuid
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
@@ -23,8 +23,19 @@ from app.models.business import (
     BusinessMembership,
     BusinessMembershipRole,
 )
+from app.models.finance import SettlementStatus
+from app.models.order import SupplierFulfilmentStatus
 from app.models.supplier import SupplierDocumentType
 from app.models.user import User
+from app.schemas.finance import (
+    SettlementBatchListResponse,
+    SupplierEarningsSummaryOut,
+)
+from app.schemas.order import (
+    SupplierFulfilmentAdvanceRequest,
+    SupplierSubOrderListResponse,
+    SupplierSubOrderOut,
+)
 from app.schemas.supplier import (
     SupplierDetailOut,
     SupplierDocumentDeleteResponse,
@@ -33,7 +44,7 @@ from app.schemas.supplier import (
     SupplierProfileOut,
     SupplierProfileUpsertRequest,
 )
-from app.services import supplier_service
+from app.services import finance_service, order_service, supplier_service
 
 router = APIRouter(prefix="/suppliers", tags=["suppliers"])
 
@@ -205,4 +216,144 @@ def get_kyc_download_url(
         storage=storage,
         settings=settings,
         ip_address=request.client.host if request.client else None,
+    )
+
+
+def _require_supplier_profile(db: Session, *, business: BusinessAccount):
+    supplier_service.ensure_supplier_business(business)
+    profile = supplier_service.get_supplier_profile_for_business(
+        db, business_id=business.id
+    )
+    if profile is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Supplier profile has not been created yet.",
+        )
+    return profile
+
+
+@router.get(
+    "/businesses/{business_id}/orders",
+    response_model=SupplierSubOrderListResponse,
+    summary="List supplier-scoped sub-orders with commission breakdown and fulfilment status",
+)
+def list_supplier_orders_endpoint(
+    fulfilment_status: SupplierFulfilmentStatus | None = Query(
+        default=None, alias="status"
+    ),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=50),
+    context: tuple[BusinessAccount, BusinessMembership] = Depends(
+        get_active_business_and_membership
+    ),
+    db: Session = Depends(get_db),
+) -> SupplierSubOrderListResponse:
+    business, _ = context
+    profile = _require_supplier_profile(db, business=business)
+    return order_service.list_supplier_orders(
+        db,
+        supplier_profile=profile,
+        fulfilment_status=fulfilment_status,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.get(
+    "/businesses/{business_id}/orders/{sub_order_id}",
+    response_model=SupplierSubOrderOut,
+    summary="Inspect a single supplier sub-order detail (strict supplier isolation)",
+)
+def get_supplier_order_detail_endpoint(
+    sub_order_id: uuid.UUID,
+    context: tuple[BusinessAccount, BusinessMembership] = Depends(
+        get_active_business_and_membership
+    ),
+    db: Session = Depends(get_db),
+) -> SupplierSubOrderOut:
+    business, _ = context
+    profile = _require_supplier_profile(db, business=business)
+    return order_service.get_supplier_order_detail(
+        db, supplier_profile=profile, sub_order_id=sub_order_id
+    )
+
+
+@router.post(
+    "/businesses/{business_id}/orders/{sub_order_id}/fulfilment",
+    response_model=SupplierSubOrderOut,
+    summary="Advance paid sub-order through confirmed -> packed -> shipped -> delivered -> completed",
+)
+def advance_supplier_fulfilment_endpoint(
+    sub_order_id: uuid.UUID,
+    payload: SupplierFulfilmentAdvanceRequest,
+    request: Request,
+    context: tuple[BusinessAccount, BusinessMembership] = Depends(
+        require_business_roles(
+            BusinessMembershipRole.OWNER,
+            BusinessMembershipRole.MANAGER,
+        )
+    ),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> SupplierSubOrderOut:
+    business, _ = context
+    profile = _require_supplier_profile(db, business=business)
+    return order_service.advance_supplier_order_fulfilment(
+        db,
+        supplier_profile=profile,
+        sub_order_id=sub_order_id,
+        actor_user=current_user,
+        target_status=payload.target_status,
+        carrier_name=payload.carrier_name,
+        tracking_number=payload.tracking_number,
+        fulfilment_notes=payload.fulfilment_notes,
+        ip_address=request.client.host if request.client else None,
+    )
+
+
+@router.get(
+    "/businesses/{business_id}/earnings",
+    response_model=SupplierEarningsSummaryOut,
+    summary="Inspect supplier commission breakdown, ledger payable balance, and settleable sub-orders",
+)
+def get_supplier_earnings_endpoint(
+    currency: str = Query(default="INR", min_length=3, max_length=3),
+    context: tuple[BusinessAccount, BusinessMembership] = Depends(
+        get_active_business_and_membership
+    ),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> SupplierEarningsSummaryOut:
+    business, _ = context
+    profile = _require_supplier_profile(db, business=business)
+    return finance_service.get_supplier_earnings_summary(
+        db,
+        supplier_profile=profile,
+        settings=settings,
+        currency=currency,
+    )
+
+
+@router.get(
+    "/businesses/{business_id}/settlements",
+    response_model=SettlementBatchListResponse,
+    summary="List settlement payout batches belonging strictly to the authenticated supplier",
+)
+def list_supplier_settlements_endpoint(
+    status_filter: SettlementStatus | None = Query(default=None, alias="status"),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=50),
+    context: tuple[BusinessAccount, BusinessMembership] = Depends(
+        get_active_business_and_membership
+    ),
+    db: Session = Depends(get_db),
+) -> SettlementBatchListResponse:
+    business, _ = context
+    profile = _require_supplier_profile(db, business=business)
+    return finance_service.list_settlement_batches(
+        db,
+        supplier_profile_id=profile.id,
+        status_filter=status_filter,
+        page=page,
+        page_size=page_size,
     )

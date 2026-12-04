@@ -18,6 +18,13 @@ export default function AccountPage() {
   const [errorMessage, setErrorMessage] = useState("");
   const [successMessage, setSuccessMessage] = useState("");
 
+  // Active sessions & password change
+  const [sessions, setSessions] = useState([]);
+  const [loadingSessions, setLoadingSessions] = useState(false);
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [changingPassword, setChangingPassword] = useState(false);
+
   // Create business form
   const [legalName, setLegalName] = useState("");
   const [tradeName, setTradeName] = useState("");
@@ -66,17 +73,73 @@ export default function AccountPage() {
     }
   }, [initializing, isAuthenticated, router]);
 
+  const loadSessions = useCallback(async () => {
+    setLoadingSessions(true);
+    try {
+      const data = await authFetch("/auth/sessions");
+      setSessions(Array.isArray(data) ? data : []);
+    } catch {
+      setSessions([]);
+    } finally {
+      setLoadingSessions(false);
+    }
+  }, [authFetch]);
+
   useEffect(() => {
     if (isAuthenticated) {
       loadBusinesses();
+      loadSessions();
     }
-  }, [isAuthenticated, loadBusinesses]);
+  }, [isAuthenticated, loadBusinesses, loadSessions]);
 
   useEffect(() => {
     if (isAuthenticated && selectedBizId) {
       loadMembers(selectedBizId);
     }
   }, [isAuthenticated, selectedBizId, loadMembers]);
+
+  async function handleRevokeSession(sessionId) {
+    setErrorMessage("");
+    setSuccessMessage("");
+    try {
+      await authFetch(`/auth/sessions/${encodeURIComponent(sessionId)}`, {
+        method: "DELETE",
+      });
+      setSuccessMessage("Active refresh session revoked.");
+      await loadSessions();
+    } catch (err) {
+      setErrorMessage(err.message || "Unable to revoke session.");
+    }
+  }
+
+  async function handleChangePassword(event) {
+    event.preventDefault();
+    setErrorMessage("");
+    setSuccessMessage("");
+    if (newPassword.length < 8) {
+      setErrorMessage("New password must be at least 8 characters with letters and digits.");
+      return;
+    }
+    setChangingPassword(true);
+    try {
+      await authFetch("/auth/change-password", {
+        method: "POST",
+        body: {
+          current_password: currentPassword,
+          new_password: newPassword,
+        },
+      });
+      setCurrentPassword("");
+      setNewPassword("");
+      setSuccessMessage("Password updated and active sessions rotated. Please sign in with your new password.");
+      await signOut();
+      router.push("/auth/login");
+    } catch (err) {
+      setErrorMessage(err.message || "Unable to update password.");
+    } finally {
+      setChangingPassword(false);
+    }
+  }
 
   const selectedBusiness = businesses.find((b) => b.id === selectedBizId) || null;
   const canCreateBusiness =
@@ -233,13 +296,27 @@ export default function AccountPage() {
             </div>
 
             <div className="flex flex-wrap gap-3">
+              <Link
+                href="/account/notifications"
+                className="border border-khushi-beige px-4 py-2.5 text-xs uppercase tracking-[0.18em] text-khushi-charcoal transition hover:border-khushi-gold"
+              >
+                Notifications
+              </Link>
               {user.role === "customer" && (
-                <Link
-                  href="/account/enquiries"
-                  className="border border-khushi-gold px-5 py-2.5 text-xs uppercase tracking-[0.18em] text-khushi-charcoal transition hover:bg-khushi-ivory"
-                >
-                  My Enquiries &amp; Quotes
-                </Link>
+                <>
+                  <Link
+                    href="/orders"
+                    className="border border-khushi-gold bg-khushi-gold px-5 py-2.5 text-xs uppercase tracking-[0.18em] text-khushi-white transition hover:bg-khushi-gold/90"
+                  >
+                    My Orders
+                  </Link>
+                  <Link
+                    href="/account/enquiries"
+                    className="border border-khushi-gold px-5 py-2.5 text-xs uppercase tracking-[0.18em] text-khushi-charcoal transition hover:bg-khushi-ivory"
+                  >
+                    My Enquiries &amp; Quotes
+                  </Link>
+                </>
               )}
               <button
                 type="button"
@@ -491,6 +568,104 @@ export default function AccountPage() {
                   Create or select a business account on the left to view team
                   memberships.
                 </p>
+              )}
+            </section>
+          </div>
+
+          {/* Account Security: Password Rotation & Active Sessions */}
+          <div className="grid gap-8 lg:grid-cols-2">
+            <section className="border border-khushi-beige bg-khushi-white p-6">
+              <p className="text-[11px] uppercase tracking-[0.22em] text-khushi-gold">
+                Account Security
+              </p>
+              <h2 className="mt-1 font-serif text-2xl font-medium text-khushi-charcoal">
+                Change Password
+              </h2>
+              <form onSubmit={handleChangePassword} className="mt-4 space-y-3">
+                <div>
+                  <label
+                    htmlFor="acc-cur-pw"
+                    className="block text-[11px] uppercase tracking-[0.14em] text-khushi-charcoal/75"
+                  >
+                    Current Password
+                  </label>
+                  <input
+                    id="acc-cur-pw"
+                    type="password"
+                    required
+                    value={currentPassword}
+                    onChange={(e) => setCurrentPassword(e.target.value)}
+                    className="mt-1 w-full border border-khushi-beige bg-khushi-ivory/40 px-3 py-2 text-sm"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="acc-new-pw"
+                    className="block text-[11px] uppercase tracking-[0.14em] text-khushi-charcoal/75"
+                  >
+                    New Password
+                  </label>
+                  <input
+                    id="acc-new-pw"
+                    type="password"
+                    required
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    className="mt-1 w-full border border-khushi-beige bg-khushi-ivory/40 px-3 py-2 text-sm"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={changingPassword}
+                  className="border border-khushi-charcoal bg-khushi-charcoal px-5 py-2.5 text-xs uppercase tracking-[0.16em] text-khushi-ivory disabled:opacity-60"
+                >
+                  {changingPassword ? "Updating..." : "Update Password"}
+                </button>
+              </form>
+            </section>
+
+            <section className="border border-khushi-beige bg-khushi-white p-6">
+              <p className="text-[11px] uppercase tracking-[0.22em] text-khushi-gold">
+                Session Control
+              </p>
+              <h2 className="mt-1 font-serif text-2xl font-medium text-khushi-charcoal">
+                Active Refresh Sessions ({sessions.length})
+              </h2>
+              {loadingSessions ? (
+                <p className="mt-4 text-xs text-khushi-charcoal/70">
+                  Loading sessions...
+                </p>
+              ) : sessions.length === 0 ? (
+                <p className="mt-4 text-xs text-khushi-charcoal/70">
+                  No active refresh sessions recorded.
+                </p>
+              ) : (
+                <ul className="mt-4 space-y-2.5 text-xs">
+                  {sessions.map((s) => (
+                    <li
+                      key={s.id}
+                      className="flex flex-wrap items-center justify-between gap-2 border border-khushi-beige bg-khushi-ivory/50 p-3"
+                    >
+                      <div>
+                        <p className="font-medium text-khushi-charcoal">
+                          {s.is_current ? "Current Session" : "Signed-in Device"} ·{" "}
+                          {s.ip_address || "Local Client"}
+                        </p>
+                        <p className="mt-0.5 text-[11px] text-khushi-charcoal/65">
+                          {s.user_agent ? s.user_agent.slice(0, 60) : "Browser client"} ·
+                          Expires {new Date(s.expires_at).toLocaleDateString()}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleRevokeSession(s.id)}
+                        className="border border-red-700 px-3 py-1 text-[10px] uppercase tracking-[0.14em] text-red-700 hover:bg-red-50"
+                      >
+                        Revoke
+                      </button>
+                    </li>
+                  ))}
+                </ul>
               )}
             </section>
           </div>

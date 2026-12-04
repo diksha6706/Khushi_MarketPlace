@@ -28,7 +28,7 @@ export default defineConfig({
       name: "chromium",
       use: {
         browserName: "chromium",
-        channel: "chrome",
+        ...(process.env.CI ? {} : { channel: "chrome" }),
       },
     },
   ],

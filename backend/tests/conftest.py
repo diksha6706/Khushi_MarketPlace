@@ -49,6 +49,7 @@ if str(BACKEND_DIR) not in sys.path:
 
 from app.core.config import get_settings  # noqa: E402
 from app.core.database import get_db  # noqa: E402
+from app.core.rate_limit import rate_limiter  # noqa: E402
 from app.core.storage import S3StorageService, get_storage_service  # noqa: E402
 from app.main import app  # noqa: E402
 
@@ -123,12 +124,21 @@ def apply_migrations():
 
 @pytest.fixture(autouse=True)
 def clean_tables():
-    """Verify isolated test DB and truncate all tables in FK-safe child-to-parent order."""
+    """Verify isolated test DB, reset in-memory rate limits, and truncate all tables."""
     _verify_live_db_name()
+    rate_limiter.clear()
     with test_engine.begin() as conn:
         conn.execute(
             text(
                 "TRUNCATE TABLE "
+                "email_deliveries, "
+                "notifications, "
+                "settlement_line_items, "
+                "settlement_batches, "
+                "ledger_entries, "
+                "ledger_transactions, "
+                "ledger_accounts, "
+                "commission_configs, "
                 "payment_refunds, "
                 "payment_webhook_events, "
                 "payment_attempts, "

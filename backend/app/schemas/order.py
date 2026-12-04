@@ -182,6 +182,14 @@ class BuyerSupplierOrderOut(BaseModel):
     fulfilment_status: SupplierFulfilmentStatus
     currency: str
     gross_amount: Decimal
+    tracking_number: str | None = None
+    carrier_name: str | None = None
+    fulfilment_notes: str | None = None
+    confirmed_at: datetime | None = None
+    packed_at: datetime | None = None
+    shipped_at: datetime | None = None
+    delivered_at: datetime | None = None
+    completed_at: datetime | None = None
     cancelled_at: datetime | None
     cancellation_reason: str | None
     items: list[OrderItemOut]
@@ -239,3 +247,62 @@ class OrderListResponse(BaseModel):
     page: int
     page_size: int
     total_pages: int
+
+
+class SupplierSubOrderOut(BaseModel):
+    """Supplier-scoped sub-order view including commission breakdown, shipping snapshot, and tracking."""
+
+    id: uuid.UUID
+    sub_order_number: str
+    order_id: uuid.UUID
+    order_number: str
+    order_status: OrderStatus
+    payment_status: OrderPaymentStatus
+    buyer_display_name: str
+    buyer_kind: str
+    fulfilment_status: SupplierFulfilmentStatus
+    currency: str
+    gross_amount: Decimal
+    commission_rate: Decimal
+    commission_amount: Decimal
+    supplier_net_amount: Decimal
+    shipping_snapshot: dict
+    tracking_number: str | None
+    carrier_name: str | None
+    fulfilment_notes: str | None
+    confirmed_at: datetime | None
+    packed_at: datetime | None
+    shipped_at: datetime | None
+    delivered_at: datetime | None
+    completed_at: datetime | None
+    cancelled_at: datetime | None
+    cancellation_reason: str | None
+    created_at: datetime
+    updated_at: datetime
+    items: list[OrderItemOut]
+
+
+class SupplierSubOrderListResponse(BaseModel):
+    """Paginated supplier fulfilment sub-orders."""
+
+    items: list[SupplierSubOrderOut]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+
+
+class SupplierFulfilmentAdvanceRequest(BaseModel):
+    """Supplier action advancing a paid sub-order through fulfilment stages."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    target_status: SupplierFulfilmentStatus
+    carrier_name: str | None = Field(default=None, max_length=128)
+    tracking_number: str | None = Field(default=None, max_length=128)
+    fulfilment_notes: str | None = Field(default=None, max_length=1000)
+
+    @field_validator("carrier_name", "tracking_number", "fulfilment_notes")
+    @classmethod
+    def clean_opt(cls, value: str | None) -> str | None:
+        return _strip_optional(value)

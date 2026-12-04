@@ -17,9 +17,28 @@ const inter = Inter({
 });
 
 export const metadata = {
-  title: "KHUSHI | Fine Natural & Lab-Grown Diamond Marketplace",
+  metadataBase: new URL(
+    process.env.NEXT_PUBLIC_SITE_URL || "https://khushidiamonds.example"
+  ),
+  title: {
+    default: "KHUSHI | Fine Natural & Lab-Grown Diamond Marketplace",
+    template: "%s | KHUSHI Diamond Exchange",
+  },
   description:
-    "A curated B2C and B2B marketplace for certified natural and lab-grown diamonds.",
+    "A curated B2C and B2B marketplace for GIA, IGI, and HRD certified natural and lab-grown diamonds with transparent pricing and insured settlement.",
+  keywords: [
+    "natural diamonds",
+    "lab-grown diamonds",
+    "GIA certified diamonds",
+    "B2B diamond marketplace",
+    "KHUSHI",
+  ],
+  openGraph: {
+    title: "KHUSHI | Fine Natural & Lab-Grown Diamond Marketplace",
+    description:
+      "Curated marketplace for certified natural and lab-grown diamonds.",
+    type: "website",
+  },
 };
 
 export default function RootLayout({ children }) {

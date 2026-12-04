@@ -16,6 +16,7 @@ from app.core.security import (
     hash_password,
     hash_refresh_token,
     password_needs_rehash,
+    password_version_digest,
     verify_password,
 )
 from app.models.user import PlatformRole, RefreshToken, User, UserStatus
@@ -104,6 +105,7 @@ def issue_session_tokens(
         user_id=user.id,
         role=user.role.value,
         settings=settings,
+        pw_ver=password_version_digest(user.password_hash),
     )
     raw_refresh = generate_refresh_token()
     refresh_record = RefreshToken(
@@ -191,6 +193,7 @@ def rotate_refresh_token(
         user_id=user.id,
         role=user.role.value,
         settings=settings,
+        pw_ver=password_version_digest(user.password_hash),
     )
     return user, access_token, expires_in, new_raw_refresh
 
@@ -248,15 +251,20 @@ def update_user_status(
 def list_users_for_admin(
     db: Session,
     *,
+    role: PlatformRole | None = None,
     page: int = 1,
     page_size: int = 20,
 ) -> AdminUserListResponse:
     """Return a paginated, deterministically ordered list of platform users."""
-    total = int(db.scalar(select(func.count(User.id))) or 0)
+    filters = []
+    if role is not None:
+        filters.append(User.role == role)
+    total = int(db.scalar(select(func.count(User.id)).where(*filters)) or 0)
     total_pages = max(1, math.ceil(total / page_size))
 
     users = db.scalars(
         select(User)
+        .where(*filters)
         .order_by(User.created_at.desc(), User.id.asc())
         .offset((page - 1) * page_size)
         .limit(page_size)
@@ -269,3 +277,81 @@ def list_users_for_admin(
         page_size=page_size,
         total_pages=total_pages,
     )
+
+
+def list_active_sessions(
+    db: Session,
+    *,
+    user_id: uuid.UUID,
+    raw_current_refresh_token: str | None = None,
+) -> list[dict]:
+    """List non-revoked, unexpired refresh sessions for the authenticated user."""
+    now = datetime.now(UTC)
+    current_hash = (
+        hash_refresh_token(raw_current_refresh_token)
+        if raw_current_refresh_token
+        else None
+    )
+    rows = list(
+        db.scalars(
+            select(RefreshToken)
+            .where(
+                RefreshToken.user_id == user_id,
+                RefreshToken.revoked_at.is_(None),
+                RefreshToken.expires_at > now,
+            )
+            .order_by(RefreshToken.created_at.desc())
+        ).all()
+    )
+    return [
+        {
+            "id": r.id,
+            "user_agent": r.user_agent,
+            "ip_address": r.ip_address,
+            "expires_at": r.expires_at,
+            "created_at": r.created_at,
+            "is_current": bool(current_hash and r.token_hash == current_hash),
+        }
+        for r in rows
+    ]
+
+
+def revoke_session_by_id(
+    db: Session, *, user_id: uuid.UUID, session_id: uuid.UUID
+) -> None:
+    """Revoke one active refresh session owned strictly by user_id."""
+    row = db.scalar(
+        select(RefreshToken).where(
+            RefreshToken.id == session_id, RefreshToken.user_id == user_id
+        )
+    )
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Session not found."
+        )
+    if row.revoked_at is None:
+        row.revoked_at = datetime.now(UTC)
+        db.commit()
+
+
+def change_user_password(
+    db: Session,
+    *,
+    user: User,
+    current_password: str,
+    new_password: str,
+) -> None:
+    """Verify current password, rotate hash, and revoke refresh sessions atomically."""
+    if not verify_password(current_password, user.password_hash):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Current password is incorrect.",
+        )
+    now = datetime.now(UTC)
+    user.password_hash = hash_password(new_password)
+    db.execute(
+        update(RefreshToken)
+        .where(RefreshToken.user_id == user.id, RefreshToken.revoked_at.is_(None))
+        .values(revoked_at=now)
+    )
+    db.commit()

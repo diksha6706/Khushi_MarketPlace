@@ -13,6 +13,13 @@ function LoginForm() {
   const { signIn } = useAuth();
 
   const justRegistered = searchParams.get("registered") === "1";
+  const rawNext = searchParams.get("next") || "";
+  const safeNextPath =
+    rawNext.startsWith("/") &&
+    !rawNext.startsWith("//") &&
+    !rawNext.includes("\\")
+      ? rawNext
+      : "/account";
 
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -38,7 +45,7 @@ function LoginForm() {
     setSubmitError("");
     try {
       await signIn({ email: email.trim(), password });
-      router.push("/account");
+      router.push(safeNextPath);
     } catch (err) {
       setSubmitError(err.message || "Invalid email or password.");
     } finally {

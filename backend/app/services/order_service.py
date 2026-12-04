@@ -50,6 +50,8 @@ from app.schemas.order import (
     OrderOut,
     OrderSummaryOut,
 )
+from app.core.config import Settings, get_settings
+from app.services import finance_service, notification_service
 from app.services.audit_service import record_audit_event
 from app.services.enquiry_service import (
     _assert_diamond_eligible_for_trade,
@@ -235,6 +237,14 @@ def _to_order_out(
                 fulfilment_status=sub.fulfilment_status,
                 currency=sub.currency,
                 gross_amount=sub.gross_amount,
+                tracking_number=sub.tracking_number,
+                carrier_name=sub.carrier_name,
+                fulfilment_notes=sub.fulfilment_notes,
+                confirmed_at=sub.confirmed_at,
+                packed_at=sub.packed_at,
+                shipped_at=sub.shipped_at,
+                delivered_at=sub.delivered_at,
+                completed_at=sub.completed_at,
                 cancelled_at=sub.cancelled_at,
                 cancellation_reason=sub.cancellation_reason,
                 items=items_out,
@@ -768,7 +778,6 @@ def create_order(
     expires_at = now + timedelta(minutes=settings.ORDER_RESERVATION_TTL_MINUTES)
     order_number = _generate_order_number()
 
-    commission_rate = settings.DEFAULT_COMMISSION_RATE
     subtotal_amount = Decimal("0.00")
 
     order = Order(
@@ -794,6 +803,9 @@ def create_order(
 
     for idx, sup_profile_id in enumerate(sorted(grouped_supplier_lines.keys()), start=1):
         lines = grouped_supplier_lines[sup_profile_id]
+        commission_rate = finance_service.resolve_commission_rate_for_supplier(
+            db, supplier_profile_id=sup_profile_id, settings=settings
+        )
         gross = sum((l["line_total"] for l in lines), Decimal("0.00")).quantize(
             Decimal("0.01"), rounding=ROUND_HALF_UP
         )
@@ -823,8 +835,25 @@ def create_order(
         )
         sub_orders_to_create.append(sub_order)
 
-        for l in lines:
+        remaining_comm = commission_amt
+        for line_idx, l in enumerate(lines):
             diamond = l["diamond"]
+            line_total = l["line_total"]
+            if line_idx == len(lines) - 1:
+                item_comm = min(line_total, max(Decimal("0.00"), remaining_comm))
+            else:
+                item_comm = min(
+                    line_total,
+                    min(
+                        remaining_comm,
+                        (line_total * commission_rate).quantize(
+                            Decimal("0.01"), rounding=ROUND_HALF_UP
+                        ),
+                    ),
+                )
+            remaining_comm -= item_comm
+            item_net = line_total - item_comm
+
             order_item_id = uuid.uuid4()
             order_items_to_create.append(
                 OrderItem(
@@ -846,7 +875,10 @@ def create_order(
                     unit_price_per_carat=l["unit_ppc"],
                     unit_total_price=l["unit_total"],
                     quantity=l["quantity"],
-                    line_total=l["line_total"],
+                    line_total=line_total,
+                    commission_rate=commission_rate,
+                    commission_amount=item_comm,
+                    supplier_net_amount=item_net,
                 )
             )
             reservations_to_create.append(
@@ -926,6 +958,20 @@ def create_order(
             status_code=status.HTTP_409_CONFLICT,
             detail="Order could not be completed due to a conflicting inventory or constraint state.",
         ) from exc
+
+    notification_service.emit_notification_and_email(
+        db,
+        user_id=buyer_user.id,
+        event_type="order_created",
+        title=f"Order {order.order_number} Created",
+        message=f"Your order {order.order_number} for {order.total_amount} {order.currency} has been created.",
+        idempotency_key=f"order_created:{order.id}",
+        settings=settings,
+        entity_type="order",
+        entity_id=order.id,
+        action_url=f"/orders/{order.id}",
+    )
+    db.commit()
 
     return _to_order_out(db, order=_load_order_bundle(db, order_id=order.id)), True
 
@@ -1139,3 +1185,408 @@ def cancel_unpaid_order(
         )
 
     return _to_order_out(db, order=_load_order_bundle(db, order_id=order.id))
+
+
+# --- Supplier Fulfilment & Admin Order Management ---
+
+_ALLOWED_FULFILMENT_TRANSITIONS: dict[
+    SupplierFulfilmentStatus, set[SupplierFulfilmentStatus]
+] = {
+    SupplierFulfilmentStatus.AWAITING_CONFIRMATION: {
+        SupplierFulfilmentStatus.CONFIRMED
+    },
+    SupplierFulfilmentStatus.CONFIRMED: {SupplierFulfilmentStatus.PACKED},
+    SupplierFulfilmentStatus.PACKED: {SupplierFulfilmentStatus.SHIPPED},
+    SupplierFulfilmentStatus.SHIPPED: {SupplierFulfilmentStatus.DELIVERED},
+    SupplierFulfilmentStatus.DELIVERED: {SupplierFulfilmentStatus.COMPLETED},
+}
+
+
+def _to_supplier_sub_order_out(
+    db: Session, *, sub: SupplierOrder, order: Order
+) -> "SupplierSubOrderOut":
+    from app.schemas.order import SupplierSubOrderOut
+
+    buyer_user = order.buyer_user or db.get(User, order.buyer_user_id)
+    buyer_business = order.buyer_business or (
+        db.get(BusinessAccount, order.buyer_business_id)
+        if order.buyer_business_id
+        else None
+    )
+    if buyer_business is not None:
+        buyer_kind = "b2b_buyer"
+        buyer_display_name = buyer_business.trade_name or buyer_business.legal_name
+    else:
+        buyer_kind = "collector"
+        buyer_display_name = buyer_user.full_name if buyer_user else "Collector"
+
+    res_by_item = {r.order_item_id: r for r in order.reservations}
+    sub_items = [it for it in order.items if it.supplier_order_id == sub.id]
+    return SupplierSubOrderOut(
+        id=sub.id,
+        sub_order_number=sub.sub_order_number,
+        order_id=order.id,
+        order_number=order.order_number,
+        order_status=order.order_status,
+        payment_status=order.payment_status,
+        buyer_display_name=buyer_display_name,
+        buyer_kind=buyer_kind,
+        fulfilment_status=sub.fulfilment_status,
+        currency=sub.currency,
+        gross_amount=sub.gross_amount,
+        commission_rate=sub.commission_rate,
+        commission_amount=sub.commission_amount,
+        supplier_net_amount=sub.supplier_net_amount,
+        shipping_snapshot=order.shipping_snapshot,
+        tracking_number=sub.tracking_number,
+        carrier_name=sub.carrier_name,
+        fulfilment_notes=sub.fulfilment_notes,
+        confirmed_at=sub.confirmed_at,
+        packed_at=sub.packed_at,
+        shipped_at=sub.shipped_at,
+        delivered_at=sub.delivered_at,
+        completed_at=sub.completed_at,
+        cancelled_at=sub.cancelled_at,
+        cancellation_reason=sub.cancellation_reason,
+        created_at=sub.created_at,
+        updated_at=sub.updated_at,
+        items=[
+            OrderItemOut(
+                id=it.id,
+                supplier_order_id=it.supplier_order_id,
+                diamond_id=it.diamond_id,
+                source_type=it.source_type,
+                enquiry_id=it.enquiry_id,
+                quotation_id=it.quotation_id,
+                sku_snapshot=it.sku_snapshot,
+                title_snapshot=it.title_snapshot,
+                origin_type_snapshot=it.origin_type_snapshot,
+                shape_snapshot=it.shape_snapshot,
+                carat_snapshot=it.carat_snapshot,
+                color_snapshot=it.color_snapshot,
+                clarity_snapshot=it.clarity_snapshot,
+                currency=it.currency,
+                unit_price_per_carat=it.unit_price_per_carat,
+                unit_total_price=it.unit_total_price,
+                quantity=it.quantity,
+                line_total=it.line_total,
+                reservation_status=(
+                    res_by_item[it.id].status if it.id in res_by_item else None
+                ),
+                reservation_expires_at=(
+                    res_by_item[it.id].expires_at if it.id in res_by_item else None
+                ),
+            )
+            for it in sub_items
+        ],
+    )
+
+
+def list_supplier_orders(
+    db: Session,
+    *,
+    supplier_profile: SupplierProfile,
+    fulfilment_status: SupplierFulfilmentStatus | None = None,
+    page: int = 1,
+    page_size: int = 20,
+):
+    """List paginated supplier-scoped sub-orders with strict tenant isolation."""
+    from app.schemas.order import SupplierSubOrderListResponse
+
+    filters = [SupplierOrder.supplier_profile_id == supplier_profile.id]
+    if fulfilment_status is not None:
+        filters.append(SupplierOrder.fulfilment_status == fulfilment_status)
+
+    total = int(
+        db.scalar(select(func.count(SupplierOrder.id)).where(*filters)) or 0
+    )
+    total_pages = max(1, math.ceil(total / page_size))
+
+    subs = list(
+        db.scalars(
+            select(SupplierOrder)
+            .where(*filters)
+            .order_by(SupplierOrder.created_at.desc(), SupplierOrder.id.asc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        ).all()
+    )
+    order_ids = sorted({s.order_id for s in subs})
+    order_map = (
+        {o.id: _load_order_bundle(db, order_id=o.id) for o in db.scalars(select(Order).where(Order.id.in_(order_ids))).all()}
+        if order_ids
+        else {}
+    )
+    return SupplierSubOrderListResponse(
+        items=[
+            _to_supplier_sub_order_out(db, sub=s, order=order_map[s.order_id])
+            for s in subs
+        ],
+        total=total,
+        page=page,
+        page_size=page_size,
+        total_pages=total_pages,
+    )
+
+
+def get_supplier_order_detail(
+    db: Session,
+    *,
+    supplier_profile: SupplierProfile,
+    sub_order_id: uuid.UUID,
+):
+    sub = db.scalar(
+        select(SupplierOrder).where(
+            SupplierOrder.id == sub_order_id,
+            SupplierOrder.supplier_profile_id == supplier_profile.id,
+        )
+    )
+    if sub is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Supplier sub-order not found.",
+        )
+    order = _load_order_bundle(db, order_id=sub.order_id)
+    return _to_supplier_sub_order_out(db, sub=sub, order=order)
+
+
+def advance_supplier_order_fulfilment(
+    db: Session,
+    *,
+    supplier_profile: SupplierProfile,
+    sub_order_id: uuid.UUID,
+    actor_user: User,
+    target_status: SupplierFulfilmentStatus,
+    carrier_name: str | None = None,
+    tracking_number: str | None = None,
+    fulfilment_notes: str | None = None,
+    ip_address: str | None = None,
+):
+    """Advance one supplier sub-order safely under canonical locks and roll up parent Order status."""
+    pre_sub = db.scalar(
+        select(SupplierOrder).where(
+            SupplierOrder.id == sub_order_id,
+            SupplierOrder.supplier_profile_id == supplier_profile.id,
+        )
+    )
+    if pre_sub is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Supplier sub-order not found.",
+        )
+
+    # Canonical Lock #1/#2: Order -> SupplierOrders (id ASC)
+    locked_order = db.scalar(
+        select(Order)
+        .where(Order.id == pre_sub.order_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    locked_subs = list(
+        db.scalars(
+            select(SupplierOrder)
+            .where(SupplierOrder.order_id == pre_sub.order_id)
+            .order_by(SupplierOrder.id.asc())
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).all()
+    )
+    target_sub = next((s for s in locked_subs if s.id == sub_order_id), None)
+    if locked_order is None or target_sub is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Order not found."
+        )
+
+    if locked_order.payment_status != OrderPaymentStatus.CAPTURED:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot fulfil supplier sub-order before payment is captured.",
+        )
+    if locked_order.order_status in {
+        OrderStatus.CANCELLED,
+        OrderStatus.REQUIRES_REFUND,
+    }:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot fulfil cancelled or refund-pending orders.",
+        )
+
+    allowed_targets = _ALLOWED_FULFILMENT_TRANSITIONS.get(
+        target_sub.fulfilment_status, set()
+    )
+    if target_status not in allowed_targets:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Cannot transition fulfilment from '{target_sub.fulfilment_status.value}' to '{target_status.value}'.",
+        )
+
+    now = datetime.now(UTC)
+    if target_status == SupplierFulfilmentStatus.CONFIRMED:
+        target_sub.confirmed_at = now
+    elif target_status == SupplierFulfilmentStatus.PACKED:
+        target_sub.packed_at = now
+    elif target_status == SupplierFulfilmentStatus.SHIPPED:
+        eff_carrier = carrier_name or target_sub.carrier_name
+        eff_tracking = tracking_number or target_sub.tracking_number
+        if not eff_carrier or not eff_tracking:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="carrier_name and tracking_number are required when marking sub-order as shipped.",
+            )
+        target_sub.carrier_name = eff_carrier
+        target_sub.tracking_number = eff_tracking
+        target_sub.shipped_at = now
+    elif target_status == SupplierFulfilmentStatus.DELIVERED:
+        target_sub.delivered_at = now
+    elif target_status == SupplierFulfilmentStatus.COMPLETED:
+        target_sub.completed_at = now
+
+    if fulfilment_notes is not None:
+        target_sub.fulfilment_notes = fulfilment_notes
+
+    target_sub.fulfilment_status = target_status
+
+    # Roll up parent OrderStatus based on all non-cancelled supplier sub-orders
+    active_subs = [
+        s for s in locked_subs if s.fulfilment_status != SupplierFulfilmentStatus.CANCELLED
+    ]
+    if active_subs and all(
+        s.fulfilment_status == SupplierFulfilmentStatus.COMPLETED for s in active_subs
+    ):
+        locked_order.order_status = OrderStatus.COMPLETED
+        locked_order.completed_at = now
+    elif active_subs and all(
+        s.fulfilment_status
+        in {SupplierFulfilmentStatus.DELIVERED, SupplierFulfilmentStatus.COMPLETED}
+        for s in active_subs
+    ):
+        locked_order.order_status = OrderStatus.FULFILLED
+    elif any(
+        s.fulfilment_status
+        in {
+            SupplierFulfilmentStatus.PACKED,
+            SupplierFulfilmentStatus.SHIPPED,
+            SupplierFulfilmentStatus.DELIVERED,
+            SupplierFulfilmentStatus.COMPLETED,
+        }
+        for s in active_subs
+    ):
+        locked_order.order_status = OrderStatus.PARTIALLY_FULFILLED
+
+    record_audit_event(
+        db,
+        actor_user_id=actor_user.id,
+        action="supplier_order_fulfilment_updated",
+        entity_type="order",
+        entity_id=locked_order.id,
+        details={
+            "supplier_order_id": str(target_sub.id),
+            "sub_order_number": target_sub.sub_order_number,
+            "new_status": target_status.value,
+            "carrier_name": target_sub.carrier_name,
+            "tracking_number": target_sub.tracking_number,
+        },
+        ip_address=ip_address,
+    )
+    db.commit()
+    notification_service.emit_notification_and_email(
+        db,
+        user_id=locked_order.buyer_user_id,
+        event_type="order_fulfilment_updated",
+        title=f"Order {locked_order.order_number}: {target_status.value.title()}",
+        message=f"Sub-order {target_sub.sub_order_number} updated to {target_status.value}.",
+        idempotency_key=f"fulfilment:{target_sub.id}:{target_status.value}",
+        settings=get_settings(),
+        entity_type="order",
+        entity_id=locked_order.id,
+        action_url=f"/orders/{locked_order.id}",
+    )
+    db.commit()
+    return _to_supplier_sub_order_out(
+        db, sub=target_sub, order=_load_order_bundle(db, order_id=locked_order.id)
+    )
+
+
+def list_orders_for_admin(
+    db: Session,
+    *,
+    order_status: OrderStatus | None = None,
+    payment_status: OrderPaymentStatus | None = None,
+    page: int = 1,
+    page_size: int = 20,
+) -> OrderListResponse:
+    """List platform-wide orders with filterable status and deterministic pagination for Admin."""
+    filters = []
+    if order_status is not None:
+        filters.append(Order.order_status == order_status)
+    if payment_status is not None:
+        filters.append(Order.payment_status == payment_status)
+
+    total = int(db.scalar(select(func.count(Order.id)).where(*filters)) or 0)
+    total_pages = max(1, math.ceil(total / page_size))
+    orders = list(
+        db.scalars(
+            select(Order)
+            .where(*filters)
+            .order_by(Order.created_at.desc(), Order.id.asc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        ).all()
+    )
+
+    items: list[OrderSummaryOut] = []
+    for order in orders:
+        sub_count = db.scalar(
+            select(func.count(SupplierOrder.id)).where(
+                SupplierOrder.order_id == order.id
+            )
+        )
+        item_count = db.scalar(
+            select(func.coalesce(func.sum(OrderItem.quantity), 0)).where(
+                OrderItem.order_id == order.id
+            )
+        )
+        buyer_user = db.get(User, order.buyer_user_id)
+        buyer_business = (
+            db.get(BusinessAccount, order.buyer_business_id)
+            if order.buyer_business_id
+            else None
+        )
+        if buyer_business is not None:
+            buyer_kind = "b2b_buyer"
+            buyer_display_name = buyer_business.trade_name or buyer_business.legal_name
+        else:
+            buyer_kind = "collector"
+            buyer_display_name = buyer_user.full_name if buyer_user else "Collector"
+
+        items.append(
+            OrderSummaryOut(
+                id=order.id,
+                order_number=order.order_number,
+                buyer_business_id=order.buyer_business_id,
+                buyer_kind=buyer_kind,
+                buyer_display_name=buyer_display_name,
+                currency=order.currency,
+                subtotal_amount=order.subtotal_amount,
+                tax_amount=order.tax_amount,
+                total_amount=order.total_amount,
+                order_status=order.order_status,
+                payment_status=order.payment_status,
+                supplier_count=int(sub_count or 0),
+                item_count=int(item_count or 0),
+                reservation_expires_at=order.reservation_expires_at,
+                created_at=order.created_at,
+                updated_at=order.updated_at,
+            )
+        )
+    return OrderListResponse(
+        items=items,
+        total=total,
+        page=page,
+        page_size=page_size,
+        total_pages=total_pages,
+    )
+
+
+def get_order_detail_for_admin(db: Session, *, order_id: uuid.UUID) -> OrderOut:
+    return _to_order_out(db, order=_load_order_bundle(db, order_id=order_id))

@@ -55,6 +55,7 @@ from app.schemas.payment import (
     BuyerPaymentAttemptOut,
     BuyerPaymentRefundOut,
 )
+from app.services import finance_service, notification_service
 from app.services.audit_service import record_audit_event
 from app.services.enquiry_service import _ensure_utc, _require_customer_role
 from app.services.order_service import (
@@ -757,6 +758,15 @@ def _apply_verified_capture_under_canonical_locks(
                 initiated_by_user_id=actor_user_id,
             )
             db.add(refund)
+        finance_service.post_anomaly_cash_receipt_under_locks(
+            db,
+            order=locked_order,
+            payment_attempt_id=target_attempt.id,
+            captured_amount=actual_amount,
+            currency=actual_currency,
+            reason="duplicate_capture_on_paid_order",
+            actor_user_id=actor_user_id,
+        )
         record_audit_event(
             db,
             actor_user_id=actor_user_id,
@@ -849,6 +859,15 @@ def _apply_verified_capture_under_canonical_locks(
             )
             db.add(refund)
 
+        finance_service.post_anomaly_cash_receipt_under_locks(
+            db,
+            order=locked_order,
+            payment_attempt_id=target_attempt.id,
+            captured_amount=actual_amount,
+            currency=actual_currency,
+            reason="capture_amount_or_currency_mismatch",
+            actor_user_id=actor_user_id,
+        )
         record_audit_event(
             db,
             actor_user_id=actor_user_id,
@@ -944,6 +963,15 @@ def _apply_verified_capture_under_canonical_locks(
                 else None
             )
 
+        finance_service.post_anomaly_cash_receipt_under_locks(
+            db,
+            order=locked_order,
+            payment_attempt_id=target_attempt.id,
+            captured_amount=captured_amount,
+            currency=captured_currency.upper(),
+            reason="late_capture_after_expiry",
+            actor_user_id=actor_user_id,
+        )
         record_audit_event(
             db,
             actor_user_id=actor_user_id,
@@ -1029,6 +1057,15 @@ def _apply_verified_capture_under_canonical_locks(
             )
             db.add(refund)
 
+        finance_service.post_anomaly_cash_receipt_under_locks(
+            db,
+            order=locked_order,
+            payment_attempt_id=target_attempt.id,
+            captured_amount=captured_amount,
+            currency=captured_currency.upper(),
+            reason="capture_after_attempt_cancelled_or_voided",
+            actor_user_id=actor_user_id,
+        )
         record_audit_event(
             db,
             actor_user_id=actor_user_id,
@@ -1085,6 +1122,15 @@ def _apply_verified_capture_under_canonical_locks(
 
     locked_order.order_status = OrderStatus.CONFIRMED
     locked_order.payment_status = OrderPaymentStatus.CAPTURED
+
+    finance_service.post_capture_ledger_entries_under_locks(
+        db,
+        locked_order=locked_order,
+        locked_subs=locked_subs,
+        payment_attempt_id=target_attempt.id,
+        captured_amount=captured_amount,
+        actor_user_id=actor_user_id,
+    )
 
     record_audit_event(
         db,
@@ -1458,6 +1504,12 @@ def dispatch_pending_refund(
             locked_order_2.order_status = OrderStatus.CANCELLED
         locked_order_2.payment_status = OrderPaymentStatus.REFUNDED
         locked_order_2.cancelled_at = locked_order_2.cancelled_at or done_now
+        finance_service.post_refund_reversal_under_locks(
+            db,
+            locked_order=locked_order_2,
+            locked_refund=locked_refund_2,
+            actor_user_id=actor_user_id,
+        )
         record_audit_event(
             db,
             actor_user_id=actor_user_id,
@@ -1844,6 +1896,12 @@ def process_payment_webhook(
                     locked_order.order_status = OrderStatus.CANCELLED
                 locked_order.payment_status = OrderPaymentStatus.REFUNDED
                 locked_order.cancelled_at = locked_order.cancelled_at or datetime.now(UTC)
+                finance_service.post_refund_reversal_under_locks(
+                    db,
+                    locked_order=locked_order,
+                    locked_refund=locked_refund,
+                    actor_user_id=None,
+                )
             elif locked_refund.status != PaymentRefundStatus.SUCCEEDED:
                 locked_refund.status = PaymentRefundStatus.FAILED
                 locked_refund.failure_reason = verified.failure_reason or "refund_failed_webhook"
@@ -1860,7 +1918,50 @@ def process_payment_webhook(
         db.rollback()
         raise
 
-    # 6. Post-commit refund dispatch (zero DB locks held during provider call).
+    # 6. Post-commit notifications & refund dispatch (outside DB locks).
+    if locked_order.payment_status == OrderPaymentStatus.CAPTURED and verified.event_type == "payment.captured":
+        notification_service.emit_notification_and_email(
+            db,
+            user_id=locked_order.buyer_user_id,
+            event_type="payment_received",
+            title=f"Payment Confirmed for {locked_order.order_number}",
+            message=f"Payment of {locked_order.total_amount} {locked_order.currency} has been captured.",
+            idempotency_key=f"pay_recv:{locked_order.id}:{verified.provider_event_id}",
+            settings=settings,
+            entity_type="order",
+            entity_id=locked_order.id,
+            action_url=f"/orders/{locked_order.id}",
+        )
+        db.commit()
+    elif verified.event_type in {"payment.failed", "payment.cancelled", "payment.voided"}:
+        notification_service.emit_notification_and_email(
+            db,
+            user_id=locked_order.buyer_user_id,
+            event_type="payment_failed",
+            title=f"Payment Update for {locked_order.order_number}",
+            message=f"Payment attempt status changed via {verified.event_type}.",
+            idempotency_key=f"pay_fail:{locked_order.id}:{verified.provider_event_id}",
+            settings=settings,
+            entity_type="order",
+            entity_id=locked_order.id,
+            action_url=f"/orders/{locked_order.id}",
+        )
+        db.commit()
+    elif verified.event_type == "refund.processed":
+        notification_service.emit_notification_and_email(
+            db,
+            user_id=locked_order.buyer_user_id,
+            event_type="refund_completed",
+            title=f"Refund Completed for {locked_order.order_number}",
+            message=f"Your refund for order {locked_order.order_number} has been processed.",
+            idempotency_key=f"ref_done:{locked_order.id}:{verified.provider_event_id}",
+            settings=settings,
+            entity_type="order",
+            entity_id=locked_order.id,
+            action_url=f"/orders/{locked_order.id}",
+        )
+        db.commit()
+
     if pending_refund_to_dispatch is not None:
         try:
             dispatch_pending_refund(

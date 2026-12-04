@@ -22,11 +22,20 @@ def _resolve_request_id(raw_id: str | None) -> str:
     return str(uuid.uuid4())
 
 
-def _apply_security_headers(response, request_id: str) -> None:
+def _apply_security_headers(response, request_id: str, *, is_prod: bool = False, skip_csp: bool = False) -> None:
     response.headers["X-Request-ID"] = request_id
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    if not skip_csp:
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'none'; frame-ancestors 'none'; base-uri 'none';"
+        )
+    if is_prod:
+        response.headers["Strict-Transport-Security"] = (
+            "max-age=31536000; includeSubDomains"
+        )
 
 
 def create_app() -> FastAPI:
@@ -74,11 +83,14 @@ def create_app() -> FastAPI:
                     "request_id": request_id,
                 },
             )
-            _apply_security_headers(response, request_id)
+            _apply_security_headers(response, request_id, is_prod=is_prod)
             return response
 
         duration_ms = round((time.perf_counter() - start) * 1000, 2)
-        _apply_security_headers(response, request_id)
+        skip_csp = not is_prod and request.url.path in {"/docs", "/redoc"}
+        _apply_security_headers(
+            response, request_id, is_prod=is_prod, skip_csp=skip_csp
+        )
         logger.info(
             "request_id=%s method=%s path=%s status=%s duration_ms=%s",
             request_id,
@@ -108,7 +120,7 @@ def create_app() -> FastAPI:
                 "request_id": request_id,
             },
         )
-        _apply_security_headers(response, request_id)
+        _apply_security_headers(response, request_id, is_prod=is_prod)
         return response
 
     application.include_router(api_v1_router, prefix=settings.API_V1_PREFIX)

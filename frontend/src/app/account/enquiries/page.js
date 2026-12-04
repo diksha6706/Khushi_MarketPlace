@@ -255,6 +255,8 @@ function BuyerEnquiriesWorkspace() {
   const enquiry = detail?.enquiry || null;
   const quotations = detail?.quotations || [];
   const activeQuote = enquiry?.active_quotation || null;
+  const acceptedQuote =
+    quotations.find((q) => q.status === "accepted") || activeQuote;
   const isTerminal =
     enquiry?.status === "accepted" || enquiry?.status === "closed";
 
@@ -694,6 +696,45 @@ function BuyerEnquiriesWorkspace() {
                         >
                           Decline Quotation
                         </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Accepted Quotation Checkout Handoff */}
+                  {acceptedQuote && enquiry.status === "accepted" && (
+                    <div className="space-y-3 border border-emerald-300 bg-emerald-50/70 p-5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-emerald-900">
+                          Accepted Quotation · v{acceptedQuote.version}
+                        </p>
+                        <span className="font-serif text-lg font-semibold text-khushi-charcoal">
+                          {formatCurrencyAmount(
+                            acceptedQuote.quoted_total_price,
+                            acceptedQuote.currency
+                          )}
+                        </span>
+                      </div>
+                      <p className="text-xs text-khushi-charcoal/80">
+                        Accepting a quotation does not reserve diamond inventory
+                        until you place an order at checkout.
+                      </p>
+                      <div className="flex flex-wrap gap-3">
+                        <Link
+                          href={`/checkout?source=quotation&enquiryId=${encodeURIComponent(
+                            enquiry.id
+                          )}&quotationId=${encodeURIComponent(
+                            acceptedQuote.id
+                          )}&diamondId=${encodeURIComponent(enquiry.diamond_id)}${
+                            enquiry.buyer_business_id
+                              ? `&businessId=${encodeURIComponent(
+                                  enquiry.buyer_business_id
+                                )}`
+                              : ""
+                          }`}
+                          className="border border-khushi-charcoal bg-khushi-charcoal px-5 py-2.5 text-xs uppercase tracking-[0.16em] text-khushi-ivory transition hover:bg-khushi-charcoal/90"
+                        >
+                          Proceed to Checkout
+                        </Link>
                       </div>
                     </div>
                   )}

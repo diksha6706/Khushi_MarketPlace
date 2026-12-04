@@ -14,8 +14,10 @@
 - `PAYMENT_WEBHOOK_TOLERANCE_SECONDS`: Replay tolerance window for webhook signatures (default `300` seconds; validated bounds `30–3600`).
 
 ### Frontend (`frontend/.env.production`)
-- `NEXT_PUBLIC_API_BASE_URL`: Production HTTPS API base URL (e.g., `https://api.khushi.in/api/v1`).
+- `NEXT_PUBLIC_API_BASE_URL`: Production HTTPS API base URL passed cleanly as a Docker build argument (`https://api.khushi.in/api/v1`).
 - `NEXT_PUBLIC_DEFAULT_CURRENCY=INR`
+- `NEXT_PUBLIC_SITE_URL`: Canonical public frontend URL for `sitemap.xml` and `robots.txt` (e.g., `https://exchange.khushi.in`).
+- `INTERNAL_API_BASE_URL`: Server-side internal API base URL for Next.js SSR metadata and dynamic sitemap generation (e.g., `http://backend:8000/api/v1` in Docker).
 
 ---
 
@@ -46,7 +48,9 @@ pg_restore --clean --if-exists --no-owner --no-privileges \
 
 ## 3. Private Storage & Security Controls
 - All corporate KYC, supplier KYC, diamond certificates, and diamond media are stored in a private bucket (`S3_BUCKET_NAME`) and served exclusively via short-lived presigned URLs (`PRESIGNED_URL_EXPIRE_SECONDS=300`).
-- HTTP responses include `X-Request-ID`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and `Referrer-Policy: strict-origin-when-cross-origin`.
+- HTTP API responses include `X-Request-ID`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, `Permissions-Policy`, and `Content-Security-Policy` (plus HSTS in production); Next.js responses set matching `Content-Security-Policy`, `Permissions-Policy`, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, and production HSTS via `next.config.mjs`.
+- Upload validation runs `NoopMalwareScanner` (EICAR byte guard only) during file byte checks; production deployments must attach a dedicated signature/heuristic AV daemon (e.g., ClamAV).
+- In-process auth rate limiting respects `TRUSTED_PROXY_HOSTS` per worker; multi-worker horizontal scaling requires a shared Redis rate-limit store.
 - Unhandled server errors return structured JSON `500` with `request_id` while keeping tracebacks in server logs only.
 
 ---
@@ -73,14 +77,15 @@ pg_restore --clean --if-exists --no-owner --no-privileges \
 
 ---
 
-## 5. Current Scope vs. Deferred Features (Not Yet Implemented / Not Production-Verified)
+## 5. Stage 5.2.3 Financial Ledger, Settlements & Platform Controls
 
-- **Implemented & tested against isolated `khushi_marketplace_test` + `SandboxPaymentProvider`:**
-  - Auth, B2B org/membership onboarding, private KYC document workflows, supplier inventory/certifications, admin moderation, enquiries & quotations (Stage 5.1), multi-supplier order & reservation engine (Stage 5.2.1), and payment initiation/webhooks/reconciliation/void/anomaly/refund orchestration behind `PaymentProvider` + `SandboxPaymentProvider` (Stage 5.2.2 Steps 1–5).
-- **Explicitly deferred (not implemented):**
-  - **Live payment gateway integration** (Razorpay / Stripe adapters and real money settlement).
-  - **Stage 5.2.3 marketplace split settlement, commission ledger entries, and automated supplier payouts.**
-  - **Buyer/Supplier/Admin payment, checkout, cart, order, and verification UI pages** (frontend currently covers editorial public pages, catalogue/search, auth/onboarding, and supplier/admin shells).
-  - **Production transactional email/notification delivery** (SMTP/SES), Redis/queue workers, and verified production cloud deployment (AWS S3, managed PostgreSQL TLS, WAF/CDN).
-- **Temporary Placeholder Photography:**
-  - `frontend/public/images/placeholders/*.jpg` contains temporary editorial placeholder assets to be replaced with studio photography before public launch.
+- **PostgreSQL-enforced double-entry ledger:** `LedgerTransaction` + `LedgerEntry` (`Numeric(14,2)`) enforce zero-sum balance via deferrable constraint trigger (`khushi_assert_ledger_transaction_balanced`) and append-only immutability via row triggers (`khushi_prevent_ledger_mutation`).
+- **Commission snapshots & settlement lifecycle:** Commission rates (`CommissionConfig`) are snapshotted per `OrderItem` / `SupplierOrder` at checkout; `SettlementBatch` transitions (`pending_approval -> approved -> processing -> settled / failed / cancelled`) are idempotent and row-locked against double settlement.
+- **Notifications, Email & Security Hardening:** Persistent in-app `Notification` inbox (`/api/v1/notifications`), `DisabledEmailProvider` in production / `DevMemoryEmailProvider` in dev & test (`EmailDeliveryLog`), active session list/revocation (`/auth/sessions`), password rotation (`/auth/change-password`), in-process auth rate limiting, and `NoopMalwareScanner` / `sweep_orphan_storage_keys`.
+- **Razorpay structural adapter:** `RazorpayPaymentProvider` supports live HMAC webhook and payment verification when configured, while staying fail-closed in production without `PAYMENT_LIVE_MODE_ENABLED=true` and full gateway secrets (`PAYMENT_PROVIDER` defaults to `disabled`).
+
+## 6. Remaining Operational / Production Prerequisites Before Go-Live
+
+- **External Gateway & Banking Activation:** Enable `PAYMENT_PROVIDER=razorpay`, `PAYMENT_LIVE_MODE_ENABLED=true`, and live Secrets Manager credentials only after merchant onboarding; replace `manual_bank_transfer_stub` payout execution when automated bank payout rails are contracted.
+- **External Email / Antivirus / Infrastructure:** Configure managed SMTP/SES email transport, deploy ClamAV/external antivirus daemon alongside `MalwareScanner` if required beyond `NoopMalwareScanner`, configure AWS S3 + managed PostgreSQL TLS + WAF/CDN.
+- **Editorial Photography Replacement:** Replace temporary assets in `frontend/public/images/placeholders/*.jpg` with final studio diamond photography prior to public launch.

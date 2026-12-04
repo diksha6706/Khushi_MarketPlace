@@ -127,6 +127,13 @@ def _validate_bytes_common(
                 detail="Declared content type does not match actual file contents.",
             )
 
+    scan_result = NoopMalwareScanner().scan_bytes(content, filename=safe_name)
+    if not scan_result.clean:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Uploaded file rejected by security malware scan.",
+        )
+
     checksum = hashlib.sha256(content).hexdigest()
     return detected_mime, canonical_ext, safe_name, checksum
 
@@ -448,3 +455,60 @@ def get_optional_storage_service(
         return get_storage_service(settings=settings)
     except HTTPException:
         return None
+
+
+class MalwareScanResult:
+    """Normalized malware inspection result for uploaded private objects."""
+
+    def __init__(self, *, clean: bool, engine: str, finding: str | None = None) -> None:
+        self.clean = clean
+        self.engine = engine
+        self.finding = finding
+
+
+class NoopMalwareScanner:
+    """Development/test structural EICAR byte-guard placeholder.
+
+    NOTE: Does not provide signature/heuristic antivirus scanning; production deployments
+    must integrate a dedicated AV engine (e.g. ClamAV) before general document ingestion.
+    """
+
+    _EICAR_PREFIX = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR"
+
+    def scan_bytes(self, content: bytes, *, filename: str) -> MalwareScanResult:
+        _ = filename
+        if self._EICAR_PREFIX in content:
+            return MalwareScanResult(
+                clean=False, engine="eicar_signature_guard", finding="EICAR_TEST_FILE"
+            )
+        return MalwareScanResult(clean=True, engine="eicar_signature_guard")
+
+
+def sweep_orphan_storage_keys(
+    storage: S3StorageService,
+    *,
+    prefix: str,
+    referenced_keys: set[str],
+    dry_run: bool = True,
+) -> list[str]:
+    """Identify (and optionally delete) unreferenced S3/MinIO keys older/outside active DB metadata."""
+    client = storage._client
+    if not hasattr(client, "list_objects_v2"):
+        return []
+    orphans: list[str] = []
+    continuation = None
+    while True:
+        kwargs = {"Bucket": storage.bucket_name, "Prefix": prefix, "MaxKeys": 500}
+        if continuation:
+            kwargs["ContinuationToken"] = continuation
+        resp = client.list_objects_v2(**kwargs)
+        for obj in resp.get("Contents", []):
+            key = obj.get("Key")
+            if key and key not in referenced_keys:
+                orphans.append(key)
+                if not dry_run:
+                    storage.delete_object(storage_key=key)
+        if not resp.get("IsTruncated"):
+            break
+        continuation = resp.get("NextContinuationToken")
+    return orphans

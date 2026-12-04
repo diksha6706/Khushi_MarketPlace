@@ -55,28 +55,46 @@ export default function SiteHeader() {
         </nav>
 
         {/* Desktop account & auth navigation */}
-        <div className="hidden items-center gap-4 text-[11px] uppercase tracking-[0.16em] text-khushi-charcoal/85 md:flex">
-          {!initializing && isAuthenticated ? (
+        <div className="hidden flex-wrap items-center justify-end gap-4 text-[11px] uppercase tracking-[0.16em] text-khushi-charcoal/85 md:flex">
+          {initializing ? (
+            <span className="text-[10px] text-khushi-charcoal/50">...</span>
+          ) : isAuthenticated ? (
             <>
               <Link
                 href="/account"
-                className="transition-colors hover:text-khushi-charcoal"
+                className="whitespace-nowrap transition-colors hover:text-khushi-charcoal"
               >
                 {user?.full_name || "Account"}
               </Link>
+              {user?.role !== "admin" && (
+                <Link
+                  href="/account/onboarding"
+                  className="whitespace-nowrap transition-colors hover:text-khushi-charcoal"
+                >
+                  Onboarding
+                </Link>
+              )}
               <Link
-                href="/account/onboarding"
+                href="/account/notifications"
                 className="transition-colors hover:text-khushi-charcoal"
               >
-                Onboarding
+                Alerts
               </Link>
               {user?.role === "customer" && (
-                <Link
-                  href="/account/enquiries"
-                  className="text-khushi-gold transition-colors hover:text-khushi-charcoal"
-                >
-                  Enquiries
-                </Link>
+                <>
+                  <Link
+                    href="/orders"
+                    className="text-khushi-gold transition-colors hover:text-khushi-charcoal"
+                  >
+                    Orders
+                  </Link>
+                  <Link
+                    href="/account/enquiries"
+                    className="text-khushi-gold transition-colors hover:text-khushi-charcoal"
+                  >
+                    Enquiries
+                  </Link>
+                </>
               )}
               {user?.role === "supplier" && (
                 <>
@@ -93,6 +111,18 @@ export default function SiteHeader() {
                     Inventory
                   </Link>
                   <Link
+                    href="/supplier/orders"
+                    className="transition-colors hover:text-khushi-charcoal"
+                  >
+                    Orders
+                  </Link>
+                  <Link
+                    href="/supplier/settlements"
+                    className="transition-colors hover:text-khushi-charcoal"
+                  >
+                    Settlements
+                  </Link>
+                  <Link
                     href="/supplier/enquiries"
                     className="transition-colors hover:text-khushi-charcoal"
                   >
@@ -102,6 +132,12 @@ export default function SiteHeader() {
               )}
               {user?.role === "admin" && (
                 <>
+                  <Link
+                    href="/admin"
+                    className="text-khushi-gold transition-colors hover:text-khushi-charcoal"
+                  >
+                    Admin Hub
+                  </Link>
                   <Link
                     href="/admin/verifications"
                     className="text-khushi-gold transition-colors hover:text-khushi-charcoal"
@@ -119,6 +155,18 @@ export default function SiteHeader() {
                     className="text-khushi-gold transition-colors hover:text-khushi-charcoal"
                   >
                     Enquiries
+                  </Link>
+                  <Link
+                    href="/admin/orders"
+                    className="text-khushi-gold transition-colors hover:text-khushi-charcoal"
+                  >
+                    Orders
+                  </Link>
+                  <Link
+                    href="/admin/finance"
+                    className="text-khushi-gold transition-colors hover:text-khushi-charcoal"
+                  >
+                    Finance
                   </Link>
                 </>
               )}
@@ -196,7 +244,7 @@ export default function SiteHeader() {
 
             <div className="my-1 border-t border-khushi-beige" />
 
-            {!initializing && isAuthenticated ? (
+            {initializing ? null : isAuthenticated ? (
               <div className="flex flex-col gap-3">
                 <Link
                   href="/account"
@@ -205,21 +253,39 @@ export default function SiteHeader() {
                 >
                   Account ({user?.full_name || "Profile"})
                 </Link>
+                {user?.role !== "admin" && (
+                  <Link
+                    href="/account/onboarding"
+                    onClick={() => setMobileOpen(false)}
+                    className="text-xs uppercase tracking-[0.16em] text-khushi-charcoal/85"
+                  >
+                    Business Onboarding
+                  </Link>
+                )}
                 <Link
-                  href="/account/onboarding"
+                  href="/account/notifications"
                   onClick={() => setMobileOpen(false)}
                   className="text-xs uppercase tracking-[0.16em] text-khushi-charcoal/85"
                 >
-                  Business Onboarding
+                  Notifications
                 </Link>
                 {user?.role === "customer" && (
-                  <Link
-                    href="/account/enquiries"
-                    onClick={() => setMobileOpen(false)}
-                    className="text-xs uppercase tracking-[0.16em] text-khushi-gold"
-                  >
-                    My Enquiries &amp; Quotes
-                  </Link>
+                  <>
+                    <Link
+                      href="/orders"
+                      onClick={() => setMobileOpen(false)}
+                      className="text-xs uppercase tracking-[0.16em] text-khushi-gold"
+                    >
+                      My Orders
+                    </Link>
+                    <Link
+                      href="/account/enquiries"
+                      onClick={() => setMobileOpen(false)}
+                      className="text-xs uppercase tracking-[0.16em] text-khushi-gold"
+                    >
+                      My Enquiries &amp; Quotes
+                    </Link>
+                  </>
                 )}
                 {user?.role === "supplier" && (
                   <>
@@ -238,6 +304,20 @@ export default function SiteHeader() {
                       Diamond Inventory
                     </Link>
                     <Link
+                      href="/supplier/orders"
+                      onClick={() => setMobileOpen(false)}
+                      className="text-xs uppercase tracking-[0.16em] text-khushi-charcoal/85"
+                    >
+                      Orders &amp; Fulfilment
+                    </Link>
+                    <Link
+                      href="/supplier/settlements"
+                      onClick={() => setMobileOpen(false)}
+                      className="text-xs uppercase tracking-[0.16em] text-khushi-charcoal/85"
+                    >
+                      Earnings &amp; Settlements
+                    </Link>
+                    <Link
                       href="/supplier/enquiries"
                       onClick={() => setMobileOpen(false)}
                       className="text-xs uppercase tracking-[0.16em] text-khushi-charcoal/85"
@@ -248,6 +328,13 @@ export default function SiteHeader() {
                 )}
                 {user?.role === "admin" && (
                   <>
+                    <Link
+                      href="/admin"
+                      onClick={() => setMobileOpen(false)}
+                      className="text-xs uppercase tracking-[0.16em] text-khushi-gold"
+                    >
+                      Admin Hub
+                    </Link>
                     <Link
                       href="/admin/verifications"
                       onClick={() => setMobileOpen(false)}
@@ -261,6 +348,20 @@ export default function SiteHeader() {
                       className="text-xs uppercase tracking-[0.16em] text-khushi-gold"
                     >
                       Diamond Moderation
+                    </Link>
+                    <Link
+                      href="/admin/orders"
+                      onClick={() => setMobileOpen(false)}
+                      className="text-xs uppercase tracking-[0.16em] text-khushi-gold"
+                    >
+                      Orders &amp; Refunds
+                    </Link>
+                    <Link
+                      href="/admin/finance"
+                      onClick={() => setMobileOpen(false)}
+                      className="text-xs uppercase tracking-[0.16em] text-khushi-gold"
+                    >
+                      Ledger &amp; Settlements
                     </Link>
                     <Link
                       href="/admin/enquiries"

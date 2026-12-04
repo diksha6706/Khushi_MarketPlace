@@ -290,7 +290,7 @@ export default function AdminVerificationsPage() {
     }
   }
 
-  if (initializing) {
+  if (initializing || !isAuthenticated) {
     return (
       <div className="flex min-h-screen flex-col">
         <SiteHeader />
@@ -349,10 +349,28 @@ export default function AdminVerificationsPage() {
               </h1>
               <div className="mt-4 flex flex-wrap gap-2">
                 <Link
+                  href="/admin"
+                  className="border border-khushi-gold px-4 py-1.5 text-[11px] uppercase tracking-[0.16em] text-khushi-gold transition hover:bg-khushi-gold hover:text-white"
+                >
+                  Admin Hub
+                </Link>
+                <Link
                   href="/admin/diamonds"
                   className="border border-khushi-gold px-4 py-1.5 text-[11px] uppercase tracking-[0.16em] text-khushi-gold transition hover:bg-khushi-gold hover:text-white"
                 >
                   Diamond Moderation Queue
+                </Link>
+                <Link
+                  href="/admin/orders"
+                  className="border border-khushi-gold px-4 py-1.5 text-[11px] uppercase tracking-[0.16em] text-khushi-gold transition hover:bg-khushi-gold hover:text-white"
+                >
+                  Orders &amp; Refunds
+                </Link>
+                <Link
+                  href="/admin/finance"
+                  className="border border-khushi-gold px-4 py-1.5 text-[11px] uppercase tracking-[0.16em] text-khushi-gold transition hover:bg-khushi-gold hover:text-white"
+                >
+                  Ledger &amp; Settlements
                 </Link>
                 <Link
                   href="/admin/enquiries"
@@ -558,7 +576,7 @@ export default function AdminVerificationsPage() {
                         {(detail.documents || []).map((doc) => (
                           <li
                             key={doc.id}
-                            className="flex items-center justify-between border border-khushi-beige bg-khushi-ivory/40 px-4 py-3 text-sm"
+                            className="flex flex-wrap items-center justify-between gap-2 border border-khushi-beige bg-khushi-ivory/40 px-4 py-3 text-sm"
                           >
                             <div>
                               <p className="font-medium text-khushi-charcoal">
@@ -757,7 +775,7 @@ export default function AdminVerificationsPage() {
                         {(supplierDetail.documents || []).map((doc) => (
                           <li
                             key={doc.id}
-                            className="flex items-center justify-between border border-khushi-beige bg-khushi-ivory/40 px-4 py-3 text-sm"
+                            className="flex flex-wrap items-center justify-between gap-2 border border-khushi-beige bg-khushi-ivory/40 px-4 py-3 text-sm"
                           >
                             <div>
                               <p className="font-medium text-khushi-charcoal">

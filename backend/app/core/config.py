@@ -24,9 +24,17 @@ class Settings(BaseSettings):
     DEFAULT_CURRENCY: str = "INR"
     DEFAULT_COMMISSION_RATE: Decimal = Decimal("0.0250")
     ORDER_RESERVATION_TTL_MINUTES: int = 15
-    PAYMENT_PROVIDER: Literal["disabled", "sandbox"] | None = None
+    PAYMENT_PROVIDER: Literal["disabled", "sandbox", "razorpay"] | None = None
+    PAYMENT_LIVE_MODE_ENABLED: bool = False
     PAYMENT_WEBHOOK_SECRET: str | None = None
     PAYMENT_WEBHOOK_TOLERANCE_SECONDS: int = 300
+    RAZORPAY_KEY_ID: str | None = None
+    RAZORPAY_KEY_SECRET: str | None = None
+    RAZORPAY_WEBHOOK_SECRET: str | None = None
+    EMAIL_PROVIDER: Literal["disabled", "dev_memory"] | None = None
+    RATE_LIMIT_ENABLED: bool = True
+    TEST_AUTH_RATE_LIMIT_PER_MINUTE: int = 300
+    TRUSTED_PROXY_HOSTS: str = "127.0.0.1"
 
     DATABASE_URL: str
     CORS_ORIGINS: str = "http://localhost:3000"
@@ -116,7 +124,7 @@ class Settings(BaseSettings):
         return self.APP_ENV.lower() == "production"
 
     @property
-    def payment_provider_effective(self) -> Literal["disabled", "sandbox"]:
+    def payment_provider_effective(self) -> Literal["disabled", "sandbox", "razorpay"]:
         if self.PAYMENT_PROVIDER is not None:
             return self.PAYMENT_PROVIDER
         if self.APP_ENV.strip().lower() == "production":
@@ -144,6 +152,16 @@ class Settings(BaseSettings):
             raise ValueError(
                 "Sandbox payment provider cannot be enabled when APP_ENV=production."
             )
+        if self.payment_provider_effective == "razorpay":
+            if (
+                not self.PAYMENT_LIVE_MODE_ENABLED
+                or not (self.RAZORPAY_KEY_ID or "").strip()
+                or not (self.RAZORPAY_KEY_SECRET or "").strip()
+                or not (self.RAZORPAY_WEBHOOK_SECRET or "").strip()
+            ):
+                raise ValueError(
+                    "Razorpay in production requires PAYMENT_LIVE_MODE_ENABLED=true and non-empty Razorpay credentials."
+                )
 
         placeholder_markers = (
             "replace_with",

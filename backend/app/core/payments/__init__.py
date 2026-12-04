@@ -12,6 +12,7 @@ from app.core.payments.base import (
     VerifiedWebhookEvent,
     WebhookSignatureError,
 )
+from app.core.payments.razorpay import RazorpayPaymentProvider
 from app.core.payments.registry import (
     clear_payment_provider_cache,
     get_payment_provider,
@@ -30,6 +31,7 @@ __all__ = [
     "PaymentProviderError",
     "ProviderPaymentStatusResult",
     "ProviderRefundResult",
+    "RazorpayPaymentProvider",
     "RefundCreateRequest",
     "SandboxPaymentProvider",
     "VerifiedWebhookEvent",

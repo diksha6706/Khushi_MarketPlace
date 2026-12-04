@@ -1,5 +1,6 @@
 """Authentication, RBAC, and business-membership authorization dependencies."""
 
+import hmac
 import uuid
 
 from fastapi import Depends, HTTPException, Path, status
@@ -9,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
 from app.core.database import get_db
-from app.core.security import decode_access_token
+from app.core.security import decode_access_token, password_version_digest
 from app.models.business import (
     BusinessAccount,
     BusinessMembership,
@@ -57,6 +58,16 @@ def get_current_user(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"Account is {user.status.value}.",
         )
+
+    token_pwv = payload.get("pwv")
+    if token_pwv is not None:
+        current_pwv = password_version_digest(user.password_hash)
+        if not hmac.compare_digest(str(token_pwv), current_pwv):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Session invalidated after password change. Please sign in again.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
 
     return user
 

@@ -1,9 +1,11 @@
 """Admin user management and business onboarding verification endpoints."""
 
+import math
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from sqlalchemy import select
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+from fastapi.responses import JSONResponse
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, require_roles
@@ -11,11 +13,13 @@ from app.core.config import Settings, get_settings
 from app.core.database import get_db
 from app.core.payments import PaymentProvider, get_payment_provider
 from app.core.storage import S3StorageService, get_storage_service
-from app.models.business import BusinessAccount, OnboardingStatus
-from app.models.diamond import DiamondListingStatus, DiamondOrigin
-from app.models.enquiry import EnquiryStatus
-from app.models.order import Order
-from app.models.payment import PaymentRefundStatus
+from app.models.audit import AuditLog
+from app.models.business import BusinessAccount, BusinessType, OnboardingStatus
+from app.models.diamond import Diamond, DiamondListingStatus, DiamondOrigin
+from app.models.enquiry import DiamondEnquiry, EnquiryStatus
+from app.models.finance import LedgerTransactionType, SettlementStatus
+from app.models.order import Order, OrderPaymentStatus, OrderStatus
+from app.models.payment import PaymentRefund, PaymentRefundStatus
 from app.models.supplier import SupplierProfile, SupplierVerificationStatus
 from app.models.user import PlatformRole, User
 from app.schemas.auth import AdminUserListResponse, UserPublic, UserStatusUpdateRequest
@@ -31,6 +35,22 @@ from app.schemas.diamond import (
     SignedAssetUrlResponse,
 )
 from app.schemas.enquiry import AdminEnquiryDetailOut, EnquiryListResponse
+from app.schemas.finance import (
+    AdminAuditLogListResponse,
+    AdminAuditLogOut,
+    AdminMarketplaceMetricsOut,
+    CommissionConfigOut,
+    CommissionConfigUpsertRequest,
+    CommissionReportRowOut,
+    FinancialReconciliationReportOut,
+    LedgerTransactionListResponse,
+    SettlementBatchCreateRequest,
+    SettlementBatchListResponse,
+    SettlementBatchOut,
+    SettlementCancelRequest,
+    SettlementProcessRequest,
+)
+from app.schemas.order import OrderListResponse, OrderOut
 from app.schemas.payment import (
     AdminOrderPaymentDetailOut,
     AdminPaymentRefundListResponse,
@@ -47,6 +67,8 @@ from app.services import (
     business_service,
     diamond_service,
     enquiry_service,
+    finance_service,
+    order_service,
     payment_service,
     supplier_service,
 )
@@ -64,12 +86,13 @@ router = APIRouter(
     summary="List platform users with pagination (Admin only)",
 )
 def list_users(
+    role: PlatformRole | None = Query(default=None),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=50),
     db: Session = Depends(get_db),
 ) -> AdminUserListResponse:
     """List users cleanly with deterministic pagination and without sensitive credentials."""
-    return auth_service.list_users_for_admin(db, page=page, page_size=page_size)
+    return auth_service.list_users_for_admin(db, role=role, page=page, page_size=page_size)
 
 
 @router.patch(
@@ -415,3 +438,484 @@ def dispatch_admin_payment_refund(
     return payment_service.to_admin_payment_refund_out(
         refund, order_number=order_number
     )
+
+
+# --- Admin Dashboard Metrics, Orders & Audit Logs ---
+
+
+@router.get(
+    "/metrics",
+    response_model=AdminMarketplaceMetricsOut,
+    summary="Real PostgreSQL marketplace operational and financial metrics (Admin only)",
+)
+def get_admin_metrics(db: Session = Depends(get_db)) -> AdminMarketplaceMetricsOut:
+    rec = finance_service.get_financial_reconciliation_report(db, currency="INR")
+    return AdminMarketplaceMetricsOut(
+        users_total=int(db.scalar(select(func.count(User.id))) or 0),
+        customers_total=int(
+            db.scalar(
+                select(func.count(User.id)).where(User.role == PlatformRole.CUSTOMER)
+            )
+            or 0
+        ),
+        suppliers_total=int(
+            db.scalar(
+                select(func.count(User.id)).where(User.role == PlatformRole.SUPPLIER)
+            )
+            or 0
+        ),
+        approved_suppliers=int(
+            db.scalar(
+                select(func.count(SupplierProfile.id)).where(
+                    SupplierProfile.verification_status
+                    == SupplierVerificationStatus.APPROVED
+                )
+            )
+            or 0
+        ),
+        pending_suppliers=int(
+            db.scalar(
+                select(func.count(SupplierProfile.id)).where(
+                    SupplierProfile.verification_status == SupplierVerificationStatus.PENDING,
+                    SupplierProfile.submitted_at.is_not(None),
+                )
+            )
+            or 0
+        ),
+        approved_b2b_buyers=int(
+            db.scalar(
+                select(func.count(BusinessAccount.id)).where(
+                    BusinessAccount.account_type == BusinessType.B2B_BUYER,
+                    BusinessAccount.onboarding_status == OnboardingStatus.APPROVED,
+                )
+            )
+            or 0
+        ),
+        pending_b2b_buyers=int(
+            db.scalar(
+                select(func.count(BusinessAccount.id)).where(
+                    BusinessAccount.account_type == BusinessType.B2B_BUYER,
+                    BusinessAccount.onboarding_status.in_(
+                        [OnboardingStatus.SUBMITTED, OnboardingStatus.UNDER_REVIEW]
+                    ),
+                )
+            )
+            or 0
+        ),
+        published_diamonds=int(
+            db.scalar(
+                select(func.count(Diamond.id)).where(
+                    Diamond.listing_status == DiamondListingStatus.PUBLISHED
+                )
+            )
+            or 0
+        ),
+        pending_diamond_reviews=int(
+            db.scalar(
+                select(func.count(Diamond.id)).where(
+                    Diamond.listing_status == DiamondListingStatus.PENDING
+                )
+            )
+            or 0
+        ),
+        enquiries_total=int(db.scalar(select(func.count(DiamondEnquiry.id))) or 0),
+        orders_total=int(db.scalar(select(func.count(Order.id))) or 0),
+        confirmed_or_fulfilled_orders=int(
+            db.scalar(
+                select(func.count(Order.id)).where(
+                    Order.order_status.in_(
+                        [
+                            OrderStatus.CONFIRMED,
+                            OrderStatus.PARTIALLY_FULFILLED,
+                            OrderStatus.FULFILLED,
+                            OrderStatus.COMPLETED,
+                        ]
+                    )
+                )
+            )
+            or 0
+        ),
+        requires_refund_orders=int(
+            db.scalar(
+                select(func.count(Order.id)).where(
+                    Order.order_status == OrderStatus.REQUIRES_REFUND
+                )
+            )
+            or 0
+        ),
+        pending_refunds_or_anomalies=int(
+            db.scalar(
+                select(func.count(PaymentRefund.id)).where(
+                    PaymentRefund.status.in_(
+                        [
+                            PaymentRefundStatus.PENDING,
+                            PaymentRefundStatus.FAILED,
+                            PaymentRefundStatus.REQUIRES_MANUAL_INTERVENTION,
+                        ]
+                    )
+                )
+            )
+            or 0
+        ),
+        pending_settlements_count=int(
+            db.scalar(
+                select(func.count(finance_service.SettlementBatch.id)).where(
+                    finance_service.SettlementBatch.status.in_(
+                        [
+                            SettlementStatus.PENDING_APPROVAL,
+                            SettlementStatus.APPROVED,
+                            SettlementStatus.FAILED,
+                        ]
+                    )
+                )
+            )
+            or 0
+        ),
+        total_captured_gmv_inr=rec.total_captured_orders,
+        total_commission_recognized_inr=rec.total_commission_recognized,
+    )
+
+
+@router.get(
+    "/orders",
+    response_model=OrderListResponse,
+    summary="List platform orders for administrative oversight",
+)
+def list_admin_orders(
+    order_status: OrderStatus | None = Query(default=None, alias="status"),
+    payment_status: OrderPaymentStatus | None = Query(default=None),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=50),
+    db: Session = Depends(get_db),
+) -> OrderListResponse:
+    return order_service.list_orders_for_admin(
+        db,
+        order_status=order_status,
+        payment_status=payment_status,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.get(
+    "/orders/{order_id}",
+    response_model=OrderOut,
+    summary="Inspect a specific platform order detail (Admin only)",
+)
+def get_admin_order_detail(
+    order_id: uuid.UUID, db: Session = Depends(get_db)
+) -> OrderOut:
+    return order_service.get_order_detail_for_admin(db, order_id=order_id)
+
+
+@router.get(
+    "/audit-logs",
+    response_model=AdminAuditLogListResponse,
+    summary="Inspect immutable security and financial audit trail (Admin only)",
+)
+def list_admin_audit_logs(
+    entity_type: str | None = Query(default=None, max_length=64),
+    action: str | None = Query(default=None, max_length=100),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=50),
+    db: Session = Depends(get_db),
+) -> AdminAuditLogListResponse:
+    filters = []
+    if entity_type:
+        filters.append(AuditLog.entity_type == entity_type.strip())
+    if action:
+        filters.append(AuditLog.action == action.strip())
+    total = int(db.scalar(select(func.count(AuditLog.id)).where(*filters)) or 0)
+    total_pages = max(1, math.ceil(total / page_size))
+    rows = list(
+        db.scalars(
+            select(AuditLog)
+            .where(*filters)
+            .order_by(AuditLog.created_at.desc(), AuditLog.id.asc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        ).all()
+    )
+    return AdminAuditLogListResponse(
+        items=[
+            AdminAuditLogOut(
+                id=r.id,
+                actor_user_id=r.actor_user_id,
+                action=r.action,
+                entity_type=r.entity_type,
+                entity_id=r.entity_id,
+                details=r.details,
+                ip_address=r.ip_address,
+                created_at=r.created_at,
+            )
+            for r in rows
+        ],
+        total=total,
+        page=page,
+        page_size=page_size,
+        total_pages=total_pages,
+    )
+
+
+# --- Stage 5.2.3 Finance: Commissions, Double-Entry Ledger & Settlements ---
+
+
+@router.get(
+    "/finance/commissions",
+    response_model=list[CommissionConfigOut],
+    summary="List platform default and supplier override commission configs (Admin only)",
+)
+def list_admin_commissions(
+    active_only: bool = Query(default=True),
+    db: Session = Depends(get_db),
+) -> list[CommissionConfigOut]:
+    return finance_service.list_commission_configs(db, active_only=active_only)
+
+
+@router.post(
+    "/finance/commissions",
+    response_model=CommissionConfigOut,
+    status_code=status.HTTP_201_CREATED,
+    summary="Set active platform-default or supplier-specific commission rate without altering historical orders",
+)
+def upsert_admin_commission(
+    payload: CommissionConfigUpsertRequest,
+    request: Request,
+    admin_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> CommissionConfigOut:
+    return finance_service.upsert_commission_config(
+        db,
+        admin_user=admin_user,
+        payload=payload,
+        ip_address=request.client.host if request.client else None,
+    )
+
+
+@router.get(
+    "/finance/commissions/report",
+    response_model=list[CommissionReportRowOut],
+    summary="Commission snapshot report across supplier sub-orders (Admin only)",
+)
+def get_admin_commission_report(
+    supplier_profile_id: uuid.UUID | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+    db: Session = Depends(get_db),
+) -> list[CommissionReportRowOut]:
+    return finance_service.list_commission_report(
+        db, supplier_profile_id=supplier_profile_id, limit=limit
+    )
+
+
+@router.get(
+    "/finance/ledger/transactions",
+    response_model=LedgerTransactionListResponse,
+    summary="Inspect immutable double-entry ledger transactions and lines (Admin only)",
+)
+def list_admin_ledger_transactions(
+    transaction_type: LedgerTransactionType | None = Query(default=None),
+    order_id: uuid.UUID | None = Query(default=None),
+    supplier_profile_id: uuid.UUID | None = Query(default=None),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=50),
+    db: Session = Depends(get_db),
+) -> LedgerTransactionListResponse:
+    return finance_service.list_ledger_transactions(
+        db,
+        transaction_type=transaction_type,
+        order_id=order_id,
+        supplier_profile_id=supplier_profile_id,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.get(
+    "/finance/reconciliation",
+    response_model=FinancialReconciliationReportOut,
+    summary="Run trial balance and financial reconciliation across ledger, payments, refunds, and settlements",
+)
+def get_admin_financial_reconciliation(
+    currency: str = Query(default="INR", min_length=3, max_length=3),
+    db: Session = Depends(get_db),
+) -> FinancialReconciliationReportOut:
+    return finance_service.get_financial_reconciliation_report(db, currency=currency)
+
+
+@router.get(
+    "/finance/suppliers/{supplier_profile_id}/earnings",
+    response_model=finance_service.SupplierEarningsSummaryOut,
+    summary="Inspect supplier payable balance and eligible settleable orders (Admin only)",
+)
+def get_admin_supplier_earnings(
+    supplier_profile_id: uuid.UUID,
+    currency: str = Query(default="INR", min_length=3, max_length=3),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+):
+    sp = db.get(SupplierProfile, supplier_profile_id)
+    if sp is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Supplier profile not found."
+        )
+    return finance_service.get_supplier_earnings_summary(
+        db, supplier_profile=sp, settings=settings, currency=currency
+    )
+
+
+@router.get(
+    "/finance/settlements",
+    response_model=SettlementBatchListResponse,
+    summary="List supplier settlement batches (Admin only)",
+)
+def list_admin_settlements(
+    supplier_profile_id: uuid.UUID | None = Query(default=None),
+    status_filter: SettlementStatus | None = Query(default=None, alias="status"),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=50),
+    db: Session = Depends(get_db),
+) -> SettlementBatchListResponse:
+    return finance_service.list_settlement_batches(
+        db,
+        supplier_profile_id=supplier_profile_id,
+        status_filter=status_filter,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.post(
+    "/finance/settlements",
+    response_model=SettlementBatchOut,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create an idempotent settlement payout batch for eligible delivered sub-orders (Admin only)",
+)
+def create_admin_settlement(
+    payload: SettlementBatchCreateRequest,
+    request: Request,
+    idempotency_key: str = Header(..., alias="Idempotency-Key"),
+    admin_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> JSONResponse:
+    batch_out, created = finance_service.create_settlement_batch(
+        db,
+        admin_user=admin_user,
+        payload=payload,
+        raw_idempotency_key=idempotency_key,
+        ip_address=request.client.host if request.client else None,
+    )
+    return JSONResponse(
+        status_code=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
+        content=batch_out.model_dump(mode="json"),
+    )
+
+
+@router.post(
+    "/finance/settlements/{batch_id}/approve",
+    response_model=SettlementBatchOut,
+    summary="Approve a pending supplier settlement batch (Admin only)",
+)
+def approve_admin_settlement(
+    batch_id: uuid.UUID,
+    request: Request,
+    admin_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> SettlementBatchOut:
+    return finance_service.approve_settlement_batch(
+        db,
+        batch_id=batch_id,
+        admin_user=admin_user,
+        ip_address=request.client.host if request.client else None,
+    )
+
+
+@router.post(
+    "/finance/settlements/{batch_id}/process",
+    response_model=SettlementBatchOut,
+    summary="Execute payout and post balanced ledger settlement entries for an approved batch (Admin only)",
+)
+def process_admin_settlement(
+    batch_id: uuid.UUID,
+    payload: SettlementProcessRequest,
+    request: Request,
+    admin_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> SettlementBatchOut:
+    return finance_service.process_settlement_batch(
+        db,
+        batch_id=batch_id,
+        admin_user=admin_user,
+        payload=payload,
+        ip_address=request.client.host if request.client else None,
+    )
+
+
+@router.post(
+    "/finance/settlements/{batch_id}/cancel",
+    response_model=SettlementBatchOut,
+    summary="Cancel an unsettled supplier settlement batch (Admin only)",
+)
+def cancel_admin_settlement(
+    batch_id: uuid.UUID,
+    payload: SettlementCancelRequest,
+    request: Request,
+    admin_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> SettlementBatchOut:
+    return finance_service.cancel_settlement_batch(
+        db,
+        batch_id=batch_id,
+        admin_user=admin_user,
+        reason=payload.reason,
+        ip_address=request.client.host if request.client else None,
+    )
+
+
+@router.get(
+    "/notifications/emails",
+    summary="Inspect audited email notification deliveries (Admin only)",
+)
+def list_admin_email_deliveries(
+    limit: int = Query(default=50, ge=1, le=200),
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    from app.models.notification import EmailDeliveryLog
+
+    rows = list(
+        db.scalars(
+            select(EmailDeliveryLog)
+            .order_by(EmailDeliveryLog.created_at.desc())
+            .limit(limit)
+        ).all()
+    )
+    return [
+        {
+            "id": str(r.id),
+            "recipient_email": r.recipient_email,
+            "event_type": r.event_type,
+            "subject": r.subject,
+            "provider": r.provider,
+            "status": r.status.value,
+            "attempt_count": r.attempt_count,
+            "error_message": r.error_message,
+            "sent_at": r.sent_at.isoformat() if r.sent_at else None,
+            "created_at": r.created_at.isoformat(),
+        }
+        for r in rows
+    ]
+
+
+@router.post(
+    "/notifications/emails/retry-failed",
+    summary="Retry failed audited email deliveries through active EmailProvider (Admin only)",
+)
+def retry_failed_emails_endpoint(
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> dict:
+    from app.services import notification_service
+
+    retried = notification_service.retry_failed_email_deliveries(
+        db, settings=settings
+    )
+    return {"retried": retried}

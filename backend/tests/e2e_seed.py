@@ -65,6 +65,14 @@ def reset_test_db() -> None:
         conn.execute(
             text(
                 "TRUNCATE TABLE "
+                "email_deliveries, "
+                "notifications, "
+                "settlement_line_items, "
+                "settlement_batches, "
+                "ledger_entries, "
+                "ledger_transactions, "
+                "ledger_accounts, "
+                "commission_configs, "
                 "payment_refunds, "
                 "payment_webhook_events, "
                 "payment_attempts, "

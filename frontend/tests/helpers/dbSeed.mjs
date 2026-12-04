@@ -18,6 +18,7 @@ export function runTestDbAction(action) {
       ...process.env,
       APP_ENV: "test",
       TEST_DATABASE_URL:
+        process.env.TEST_DATABASE_URL ||
         "postgresql+psycopg://diksha6706@127.0.0.1:5432/khushi_marketplace_test",
     },
   });
